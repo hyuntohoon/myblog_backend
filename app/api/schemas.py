@@ -1835,7 +1835,7 @@ class AutomationJob(BaseModel):
     trigger: str
     timezone: Optional[str] = None
     executor: str
-    location: Literal["aws", "mac", "github"]
+    location: Literal["aws", "mac", "windows", "github"]
     declared_state: Literal["active", "disabled", "obsolete", "manual_only", "consumer_only", "dropped"]
     drains: List[str] = Field(default_factory=list)
     queue_keys: List[str] = Field(default_factory=list)
