@@ -12007,6 +12007,11 @@
             "description": "Validation Error"
           }
         },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "summary": "Get Album Research",
         "tags": [
           "research"
@@ -12107,6 +12112,11 @@
             "description": "Validation Error"
           }
         },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "summary": "Get Research Status Map",
         "tags": [
           "research"

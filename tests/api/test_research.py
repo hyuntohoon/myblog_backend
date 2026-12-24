@@ -4,6 +4,8 @@ import uuid
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from app.di import get_research_service
 from app.services.research_service import (
     AlbumNotFoundError,
@@ -182,6 +184,55 @@ class TestTriggerResearch:
             resp = client.post(f"/api/research/albums/{ALB1}", json={})
 
         assert resp.status_code == 401
+
+
+def _prod_settings():
+    s = MagicMock()
+    s.ENV = "prod"
+    s.COGNITO_USER_POOL_ID = "ap-northeast-2_TestPool"
+    s.COGNITO_ALLOWED_CLIENT_IDS = "test-spa-client"
+    s.COGNITO_REGION = "ap-northeast-2"
+    s.OWNER_SUB = "owner-sub"
+    return s
+
+
+class TestResearchReadsAreGated:
+    """Both GETs were reachable with no token at all (CHORE-agent-quality-audit)."""
+
+    @pytest.mark.parametrize("path", [
+        f"/api/research/albums/{ALB1}",
+        f"/api/research/status?album_ids={ALB1}",
+    ])
+    def test_no_token_is_401_and_reads_nothing(self, client, app, path):
+        import app.core.auth as auth_module
+
+        svc = MagicMock()
+        _override(app, svc)
+        with patch.object(auth_module, "settings", _prod_settings()):
+            resp = client.get(path)
+
+        assert resp.status_code == 401
+        svc.get_research.assert_not_called()
+        svc.status_map.assert_not_called()
+        app.dependency_overrides.clear()
+
+    @pytest.mark.parametrize("sub,note,status_map", [
+        ("member-sub", 403, 200),
+        ("owner-sub", 200, 200),
+    ])
+    def test_note_is_owner_only_and_status_is_any_member(self, client, app, sub, note, status_map):
+        import app.core.auth as auth_module
+
+        svc = MagicMock()
+        svc.get_research.return_value = _row()
+        svc.status_map.return_value = {ALB1: "done"}
+        _override(app, svc)
+        app.dependency_overrides[auth_module.require_cognito_token] = lambda: {"sub": sub}
+        with patch.object(auth_module, "settings", _prod_settings()):
+            assert client.get(f"/api/research/albums/{ALB1}").status_code == note
+            assert client.get(f"/api/research/status?album_ids={ALB1}").status_code == status_map
+        assert svc.get_research.called is (note == 200)
+        app.dependency_overrides.clear()
 
 
 # ── service transition logic (the RFC gates) ─────────────────────────────────────

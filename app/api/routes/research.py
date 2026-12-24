@@ -3,8 +3,10 @@
 #
 # Notes belong to the ALBUM, not the surface — the same two routes back the BucketBoard
 # item and the /write editor. POST (manual trigger / restart / refine) is Cognito-JWT at
-# the API Gateway (matching infra/apigateway.tf route). GET rides the edge_guard catch-all
-# (api_get_proxy) like GET /api/buckets — no JWT route; reachable only via CloudFront.
+# the API Gateway (matching infra/apigateway.tf route). The GETs ride the edge_guard
+# catch-all (api_get_proxy), which only proves the request came through CloudFront — not who
+# sent it — so they verify the token HERE: the note itself is owner-only; the status map,
+# which carries a state word and never the note, is open to any signed-in member.
 import logging
 from typing import Dict
 
@@ -16,6 +18,7 @@ from app.api.schemas import (
     ResearchStatusMapResponse,
     ResearchTriggerRequest,
 )
+from app.core.auth import require_cognito_token
 from app.core.authz import require_owner
 from app.core.ids import parse_uuid_list_or_400, parse_uuid_or_404
 from app.db.session import get_db
@@ -55,6 +58,7 @@ def get_research_status_map(
     album_ids: str = Query(..., description="Comma-separated album ids."),
     db: Session = Depends(get_db),
     svc: ResearchService = Depends(get_research_service),
+    _claims: Dict = Depends(require_cognito_token),
 ):
     """Batched {album_id -> status} for a board's covers in ONE query. Replaces
     the per-cover GET fan-out (album-count concurrent requests on mount) that hit
@@ -73,6 +77,7 @@ def get_album_research(
     album_id: str,
     db: Session = Depends(get_db),
     svc: ResearchService = Depends(get_research_service),
+    _claims: Dict = Depends(require_owner),
 ):
     # 404 when no note yet → the writer GUI shows the "조사하기" button in its place.
     row = svc.get_research(db, parse_uuid_or_404(album_id))

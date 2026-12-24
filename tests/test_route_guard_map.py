@@ -81,6 +81,9 @@ OWNER_ONLY = [
     'app.api.routes.posts:restore_post',                             # PATCH /api/posts/{post_id}/restore
     'app.api.routes.posts:update_post',                              # PUT /api/posts/{post_id}
     'app.api.routes.publish:create_post',                            # POST /api/publish
+    # CHORE-agent-quality-audit: this GET was edge_guard-only, so anyone could read a
+    # note marked "never public" by album id.
+    'app.api.routes.research:get_album_research',                    # GET /api/research/albums/{album_id}
     'app.api.routes.research:trigger_album_research',                # POST /api/research/albums/{album_id}
     'app.api.routes.reviews:owner_delete_review',                    # DELETE /api/reviews/{review_id}
     'app.api.routes.reviews:put_album_best_new',                     # PUT /api/reviews/albums/{album_id}/best-new
@@ -173,6 +176,12 @@ def test_owner_only_endpoint_is_owner_gated(endpoint: str) -> None:
         f"{endpoint} lost require_owner (now: {sorted(guards) or 'UNGATED'}). "
         f"With self-signup enabled this is reachable by any member of the pool."
     )
+
+
+def test_research_status_map_needs_a_signed_in_member() -> None:
+    # Any member: it seeds the dots on a member's own board. It must never be open.
+    guards = _live_map().get('app.api.routes.research:get_research_status_map')
+    assert guards == {"require_cognito_token"}
 
 
 @pytest.mark.parametrize("endpoint", OWNER_OR_DRAFT_AGENT)
