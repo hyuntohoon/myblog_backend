@@ -39,7 +39,8 @@ from app.api.schemas import (
 )
 from app.api.routes.me import provisioned_member_id, provisioned_owner_id
 from app.clients.sqs_client import get_spotify_connection_status
-from app.core.authz import require_owner_or_draft_agent
+from app.core.auth import require_cognito_token
+from app.core.authz import is_owner, require_owner_or_draft_agent
 from app.core.config import get_settings
 from app.core.ids import parse_uuid_or_404
 from app.db.session import get_db
@@ -76,6 +77,14 @@ from app.services.research_service import ResearchService
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+
+def _require_owner_for_research(claims: Dict) -> None:
+    """Auto-research runs on the owner's Claude subscription, so only the owner may turn
+    it on. The manual trigger (POST /api/research/albums/{id}) is owner-gated by its
+    dependency; bucket routes are open to every member, so they check here."""
+    if not is_owner(claims):
+        raise HTTPException(status_code=403, detail="Auto-research is owner only")
 
 
 # Auto-research enqueue (FEAT-album-research-notes) now lives in
@@ -438,8 +447,11 @@ def update_bucket(
     research_svc: ResearchService = Depends(get_research_service),
     genre_svc: GenreService = Depends(get_genre_service),
     member_id: uuid.UUID = Depends(provisioned_member_id),
+    claims: Dict = Depends(require_cognito_token),
 ):
     updates = req.model_dump(exclude_unset=True)
+    if updates.get("research_mode") in ("all", "selected"):
+        _require_owner_for_research(claims)
     try:
         bucket = svc.update_bucket(db, member_id, bucket_id, **updates)
     except BucketNotFoundError:
@@ -518,6 +530,7 @@ def reorder(
     svc: BucketService = Depends(get_bucket_service),
     research_svc: ResearchService = Depends(get_research_service),
     member_id: uuid.UUID = Depends(provisioned_member_id),
+    claims: Dict = Depends(require_cognito_token),
 ):
     try:
         svc.reorder(db, member_id, [b.model_dump() for b in req.buckets])
@@ -536,7 +549,8 @@ def reorder(
     # never sees — so a moved-in album would otherwise never get a research row.
     # Enqueue each touched 'all' bucket's note-less items here too (dedup-gated, so
     # already-noted/queued albums and pure within-bucket reorders are no-ops).
-    for b in req.buckets:
+    # Owner only: a member bucket may still carry a mode set before that was enforced.
+    for b in req.buckets if is_owner(claims) else []:
         bucket = svc.get_bucket(db, b.id, member_id)
         if bucket is not None and bucket.research_mode == "all":
             _safe_enqueue_bucket(db, research_svc, bucket)
@@ -588,6 +602,7 @@ def add_item(
     research_svc: ResearchService = Depends(get_research_service),
     genre_svc: GenreService = Depends(get_genre_service),
     member_id: uuid.UUID = Depends(provisioned_member_id),
+    claims: Dict = Depends(require_cognito_token),
 ):
     # FEAT-multi-user Phase 2: the drop endpoint scopes to the authenticated member;
     # the item lands in the member's own (owned) bucket. The public-page sign-in
@@ -713,8 +728,8 @@ def add_item(
         genres.get(str(item.album_id)) if item.album_id is not None else None,
     )
     # Auto-research: an album added to an 'all'-mode bucket is enqueued (dedup-gated). Album
-    # rows only — a non-album row has no album to research.
-    if item.album_id is not None:
+    # rows only — a non-album row has no album to research. Owner only (see reorder).
+    if item.album_id is not None and is_owner(claims):
         bucket = svc.get_bucket(db, bucket_id, member_id)
         if bucket is not None and bucket.research_mode == "all":
             _safe_enqueue_album(db, research_svc, item.album_id)
@@ -781,8 +796,11 @@ def update_item(
     research_svc: ResearchService = Depends(get_research_service),
     genre_svc: GenreService = Depends(get_genre_service),
     member_id: uuid.UUID = Depends(provisioned_member_id),
+    claims: Dict = Depends(require_cognito_token),
 ):
     updates = req.model_dump(exclude_unset=True)
+    if updates.get("research_selected") is True:
+        _require_owner_for_research(claims)
     try:
         item = svc.update_item(db, member_id, bucket_id, item_id, **updates)
     except ItemNotFoundError:

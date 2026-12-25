@@ -1426,3 +1426,92 @@ class TestTreeSpotifyUri:
         assert items["album"]["spotify_uri"] is None
         assert items["track"]["spotify_uri"] is None
         app.dependency_overrides.clear()
+
+
+class TestAutoResearchIsOwnerOnly:
+    """Auto-research spends the owner's Claude subscription. Bucket routes are open to
+    every member, so each path that can queue research is driven here as a member AND as
+    the owner — the owner half proves the member half is not passing vacuously."""
+
+    @pytest.fixture
+    def acting_as(self, app):
+        import uuid
+
+        import app.core.auth as auth_module
+        from app.api.routes.me import provisioned_member_id
+
+        settings = MagicMock()
+        settings.ENV = "prod"
+        settings.OWNER_SUB = "owner-sub"
+
+        def _as(sub):
+            app.dependency_overrides[auth_module.require_cognito_token] = lambda: {"sub": sub}
+            app.dependency_overrides[provisioned_member_id] = lambda: uuid.uuid4()
+
+        with patch.object(auth_module, "settings", settings):
+            yield _as
+        app.dependency_overrides.clear()
+
+    def _setup(self, app, mode):
+        bucket = _bucket(bucket_id="bk-1", items=[_item()])
+        bucket.research_mode = mode
+        svc = MagicMock()
+        svc.get_bucket.return_value = bucket
+        svc.update_bucket.return_value = bucket
+        svc.add_item.return_value = _item()
+        svc.update_item.return_value = _item()
+        svc.reviewed_album_ids.return_value = set()
+        research = MagicMock()
+        research.status_map.return_value = {}
+        research.enqueue_bucket.return_value = 1
+        _override(app, svc, research)
+        return svc, research
+
+    @staticmethod
+    def _queued(research):
+        return research.enqueue_bucket.called or research.enqueue_album.called
+
+    @pytest.mark.parametrize("mode", ["all", "selected"])
+    def test_turning_the_mode_on(self, client, app, acting_as, mode):
+        svc, research = self._setup(app, mode)
+        acting_as("member-sub")
+        assert client.patch("/api/buckets/bk-1", json={"research_mode": mode}).status_code == 403
+        svc.update_bucket.assert_not_called()
+        assert not self._queued(research)
+
+        acting_as("owner-sub")
+        assert client.patch("/api/buckets/bk-1", json={"research_mode": mode}).status_code == 200
+        assert self._queued(research)
+
+    def test_a_member_may_still_turn_it_off_and_rename(self, client, app, acting_as):
+        svc, _ = self._setup(app, "off")
+        acting_as("member-sub")
+        assert client.patch("/api/buckets/bk-1", json={"research_mode": "off"}).status_code == 200
+        assert client.patch("/api/buckets/bk-1", json={"name": "새 이름"}).status_code == 200
+
+    def test_checking_an_item(self, client, app, acting_as):
+        svc, research = self._setup(app, "selected")
+        url = "/api/buckets/bk-1/items/it-1"
+        acting_as("member-sub")
+        assert client.patch(url, json={"research_selected": True}).status_code == 403
+        svc.update_item.assert_not_called()
+        assert client.patch(url, json={"note": "메모"}).status_code == 200
+        assert not self._queued(research)
+
+        acting_as("owner-sub")
+        assert client.patch(url, json={"research_selected": True}).status_code == 200
+        assert self._queued(research)
+
+    @pytest.mark.parametrize("call,ok", [
+        (lambda c: c.post("/api/buckets/bk-1/items", json={"album_id": "alb-1"}), 201),
+        (lambda c: c.put("/api/buckets/reorder", json={"buckets": [{"id": "bk-1", "item_ids": ["it-1"]}]}), 204),
+    ], ids=["add", "reorder"])
+    def test_filling_a_bucket_that_already_has_the_mode_on(self, client, app, acting_as, call, ok):
+        _, research = self._setup(app, "all")
+        acting_as("member-sub")
+        assert call(client).status_code == ok  # the member's own edit still works
+        assert not self._queued(research)
+
+        acting_as("owner-sub")
+        assert call(client).status_code == ok
+        assert self._queued(research)
