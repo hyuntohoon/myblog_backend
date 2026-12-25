@@ -90,12 +90,20 @@ def _int(value: Any) -> Optional[int]:
 
 
 def _current_lrclib_id(row: Optional[TrackLyrics]) -> Optional[int]:
+    """The LRCLIB id the row serves, wherever its evidence keeps it: top level, or the
+    promotion block of an older best-of row. Same keys and order as the worker's
+    ``lyrics_suspicion_service._SERVED_LRCLIB_ID_SQL``."""
     if row is None:
         return None
     ev = row.evidence or {}
     picked = ev.get("lrclib_id")
-    if picked is None and isinstance(ev.get("promotion"), dict):
-        picked = ev["promotion"].get("lrclib_id")
+    promotion = ev.get("promotion")
+    if picked is None and isinstance(promotion, dict):
+        chosen = promotion.get("chosen")
+        if isinstance(chosen, dict):
+            picked = chosen.get("lrclib_id")
+        if picked is None:
+            picked = promotion.get("lrclib_id")
     return _int(picked)
 
 

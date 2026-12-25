@@ -190,6 +190,22 @@ class TestDecisions:
         assert ev["rejected_lrclib_id"] == WRONG
         assert sent == [("recheck", str(tid), False)]  # sent after the commit
 
+    def test_rejecting_an_older_best_of_row_takes_it_down(self, factory, track):
+        # Rows from before Step 1 keep the served id only at promotion.chosen.
+        sid, tid = track
+        _seed(factory, tid, evidence={"match_basis": "best-of",
+                                      "promotion": {"chosen": {"lrclib_id": WRONG}}})
+        s = factory()
+        s.execute(text("INSERT INTO track_lyrics_reports (track_id, reason) VALUES (:t, 'timing')"),
+                  {"t": tid})
+        s.commit()
+        s.close()
+        res, sent = _decide(factory, sid, "reject", WRONG)
+        assert (res.outcome, res.recheck_enqueued, res.reports_resolved) == ("applied", True, 1)
+        status, _, plain, synced, _ = _row(factory, tid)
+        assert (status, plain, synced) == ("review_required", None, None)
+        assert sent == [("recheck", str(tid), False)]
+
     def test_rejecting_another_candidate_only_records_it_and_is_idempotent(self, factory, track):
         sid, tid = track
         _seed(factory, tid, evidence={"match_basis": "exact-title", "lrclib_id": GOOD})

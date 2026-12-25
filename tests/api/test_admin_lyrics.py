@@ -13,6 +13,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 from sqlalchemy.exc import OperationalError
 
+from myblog_shared_db.models import TrackLyrics
+
 from app.api.schemas import (
     AdminLyricsCandidates,
     AdminLyricsCurrent,
@@ -269,3 +271,49 @@ class TestKeepDispatch:
             with pytest.raises(ValueError):
                 svc.decide(MagicMock(), spotify_track_id=SID, action="bogus", lrclib_id=None, actor="o")
         unlock.assert_not_called()
+
+
+class TestRejectServedLyric:
+    """The served id sits in one of three places, by the row's age. Missing one meant the
+    owner's reject answered "applied" while the lyric stayed up."""
+
+    WRONG = 14059528
+
+    def _reject(self, evidence, lrclib_id):
+        row = TrackLyrics(
+            track_id="tid", match_status="matched", evidence=evidence, matcher_version="v",
+            lyric_plain="wrong words", lyric_synced="[00:01.00]wrong words",
+        )
+        db = MagicMock()
+        db.query.return_value.filter.return_value.with_for_update.return_value.one_or_none.return_value = row
+        db.execute.return_value.rowcount = 2  # open reports closed
+        sqs = MagicMock()
+        sqs.send_lyrics_recheck.return_value = True
+        svc = LyricsAdminService(sqs=sqs)
+        with patch.object(svc, "_track", return_value=SimpleNamespace(id="tid")):
+            res = svc.decide(db, spotify_track_id=SID, action="reject", lrclib_id=lrclib_id, actor="o")
+        return res, row, sqs
+
+    @pytest.mark.parametrize("evidence", [
+        {"lrclib_id": WRONG},
+        {"promotion": {"chosen": {"lrclib_id": WRONG}}},
+        {"promotion": {"lrclib_id": WRONG}},
+    ])
+    def test_applied_means_it_was_taken_down(self, evidence):
+        res, row, sqs = self._reject(evidence, self.WRONG)
+        assert (res.outcome, res.recheck_enqueued, res.reports_resolved) == ("applied", True, 2)
+        assert (row.match_status, row.lyric_plain, row.lyric_synced) == ("review_required", None, None)
+        assert row.evidence["manual"]["previous"]["lrclib_id"] == self.WRONG
+        sqs.send_lyrics_recheck.assert_called_once_with("tid")
+
+    def test_another_candidate_leaves_the_served_lyric_up(self):
+        res, row, sqs = self._reject({"promotion": {"chosen": {"lrclib_id": self.WRONG}}}, 1)
+        assert (row.match_status, row.lyric_plain) == ("matched", "wrong words")
+        assert (res.recheck_enqueued, res.reports_resolved) == (False, 0)
+        sqs.send_lyrics_recheck.assert_not_called()
+
+    @pytest.mark.parametrize("evidence", [{}, {"promotion": None}, {"promotion": {"chosen": "x"}}])
+    def test_no_id_anywhere_is_none(self, evidence):
+        from app.services.lyrics_admin_service import current_view
+
+        assert current_view(TrackLyrics(match_status="matched", evidence=evidence)).lrclib_id is None
