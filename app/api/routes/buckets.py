@@ -542,6 +542,9 @@ def reorder(
         # FEAT-my-buckit-artist (V32): a cross-bucket move of a non-artist item into an Artist
         # bucket is rejected (the move path's artist-only gate).
         raise HTTPException(status_code=400, detail=str(e))
+    except DuplicateItemError:
+        # Same body as add_item's duplicate 409; nothing was moved.
+        raise HTTPException(status_code=409, detail="Item already in this bucket")
     except SystemBucketError as e:
         raise HTTPException(status_code=409, detail=str(e))
     # Auto-research: dragging an album INTO an 'all'-mode bucket persists through

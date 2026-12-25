@@ -371,12 +371,17 @@ class BucketService:
 
     def reviewed_album_ids(self, db: Session, album_ids: Sequence) -> set:
         """Subset of the given album ids that already have a published review
-        (appear in post_albums). One query, used for the already_reviewed badge."""
+        (post_albums ⋈ posts where status='published', as library_service.list_reviewed).
+        One query, used for the already_reviewed badge — including on the public viewer,
+        so a draft or archived post must never count."""
         if not album_ids:
             return set()
         rows = db.execute(
-            select(post_albums.c.album_id).where(
-                post_albums.c.album_id.in_(list(album_ids))
+            select(post_albums.c.album_id)
+            .join(Post, Post.id == post_albums.c.post_id)
+            .where(
+                post_albums.c.album_id.in_(list(album_ids)),
+                Post.status == "published",
             )
         ).all()
         return {str(r.album_id) for r in rows}
@@ -1499,6 +1504,9 @@ class BucketService:
         item_ids in their new top→bottom order. An item appearing under a bucket
         other than its current one is a cross-bucket move (bucket_id reassigned).
         Positions are rewritten 0..n so repeated calls converge.
+
+        Moving an album/track/review/artist into a bucket that already holds it raises
+        DuplicateItemError and changes nothing.
         """
         # Validate target buckets up front, capturing each one's type for the gate below.
         bucket_ids = [b["id"] for b in buckets]
@@ -1564,7 +1572,15 @@ class BucketService:
                 item.bucket_id = b["id"]
                 item.position = pos
 
-        db.commit()
+        try:
+            db.commit()
+        except IntegrityError as error:
+            db.rollback()
+            # Only the per-kind partial-uniques (V30/V32) mean "already there"; let any other
+            # constraint error surface, as _add_typed_item does.
+            if "uq_review_bucket_items_" not in str(error.orig):
+                raise
+            raise DuplicateItemError() from error
 
     # ── the Playback Bucket (FEAT-playback-bucket-player) ─────────────────────────
 

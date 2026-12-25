@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
-_TS = datetime(2026, 7, 14, 12, 0, tzinfo=timezone.utc)
+# Recent: the public read ignores now-playing rows older than NOW_PLAYING_MAX_AGE.
+_TS = datetime.now(timezone.utc) - timedelta(minutes=6)
 
 
 def _override(app, svc):
@@ -146,8 +147,6 @@ class TestPublicNowPlayingServiceUnit:
         assert pick.source_username is None and pick.played_at is None
 
     def test_both_playing_most_recent_wins(self):
-        from datetime import timedelta
-
         from app.services.integration_service import IntegrationService
 
         user = SimpleNamespace(id=uuid.UUID(int=7))
@@ -181,3 +180,55 @@ class TestPublicNowPlayingServiceUnit:
         db = _svc_db(user, lastfm_row=None, spotify_row=sp_idle)
         svc = IntegrationService(users=MagicMock())
         assert svc.public_now_playing(db, "rj") is None
+
+    def test_rows_too_old_to_be_true_are_ignored(self):
+        from app.services.integration_service import NOW_PLAYING_MAX_AGE, IntegrationService
+
+        user = SimpleNamespace(id=uuid.UUID(int=7))
+        svc = IntegrationService(users=MagicMock())
+
+        def _pick(lastfm_age, spotify_age):
+            now = datetime.now(timezone.utc)
+            lf = SimpleNamespace(
+                artist_name="a", track_name="lf", album_name=None, image_url=None,
+                played_at=None, created_at=now - lastfm_age,
+            )
+            sp = SimpleNamespace(
+                is_playing=True, artist_name="sa", track_name="sp", album_name=None,
+                image_url=None, updated_at=now - spotify_age,
+            )
+            pick = svc.public_now_playing(_svc_db(user, lf, sp), "rj")
+            return pick and pick.source
+
+        old = NOW_PLAYING_MAX_AGE + timedelta(seconds=30)
+        # One poll interval (15 min) plus the worker's run time is still current.
+        fresh = timedelta(minutes=17)
+        assert _pick(old, old) is None
+        assert _pick(fresh, old) == "lastfm"
+        assert _pick(old, fresh) == "spotify"
+
+
+class TestDisconnectClearsNowPlaying:
+    """Nothing polls a disconnected member, so nothing else would clear the row."""
+
+    def _deletes(self, provider):
+        from app.services import integration_service as mod
+
+        db = MagicMock()
+        with patch.object(mod, "LyricsDemandStore"):
+            assert mod.IntegrationService(users=MagicMock()).disconnect(
+                db, uuid.UUID(int=7), provider
+            ) is True
+        # In the disconnect's own transaction: one commit, after the delete.
+        names = [c[0] for c in db.method_calls]
+        assert names.count("commit") == 1 and names.index("execute") < names.index("commit")
+        return [str(c.args[0]) for c in db.execute.call_args_list]
+
+    def test_lastfm_clears_only_the_now_playing_row(self):
+        (sql,) = self._deletes("lastfm")
+        assert sql.startswith("DELETE FROM lastfm_recent_tracks")
+        assert "is_now_playing IS true" in sql  # scrobble history stays
+
+    def test_spotify_clears_the_member_singleton(self):
+        (sql,) = self._deletes("spotify")
+        assert sql.startswith("DELETE FROM spotify_member_now_playing")

@@ -9,11 +9,11 @@ from __future__ import annotations
 import json
 import logging
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, NamedTuple, Optional
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from myblog_shared_db.lyrics_demand import LyricsDemandStore
@@ -41,6 +41,14 @@ SPOTIFY_PROVIDER = "spotify"
 # their connection while their library, plays and follows still create translation work.
 # A change to either list lands in both in the same PR.
 SPOTIFY_DISCOVERY_ORIGINS = ("saved", "recent", "follow")
+
+# The public read ignores a now-playing row older than this. Both polls (worker crons
+# lastfm_recent_tracks and spotify_member_poll) run every 15 minutes and rewrite the row on
+# each pass, so while polling works a row never gets much older than 15; the extra 5 covers
+# the worker's own run time (120 s limit) and a late tick. Anything older has missed a poll
+# (reauth/error status, an outage, a write that landed after a disconnect), and no song is
+# likely to still be playing.
+NOW_PLAYING_MAX_AGE = timedelta(minutes=20)
 
 # accounts.spotify.com is the AUTH host (code/token exchange), NOT the Web API
 # content host — the rule-#9-blessed exception (same constant as PlaybackService).
@@ -251,7 +259,9 @@ class IntegrationService:
     def disconnect(self, db: Session, member_id: uuid.UUID, provider: str) -> bool:
         """Remove the member's integration for a provider. Idempotent (returns False
         if there was nothing to disconnect). Scrobble history is left in place (it is
-        the member's own data and cascades on account deletion).
+        the member's own data and cascades on account deletion). The now-playing row is
+        not history: only the poll clears it and a disconnected member is no longer
+        polled, so it goes in the same transaction or it stays on the public profile.
 
         Disconnecting Spotify also revokes that member's lyrics discovery scopes in
         the SAME transaction as the credential delete (OQ6, resolved 2026-09-09).
@@ -275,7 +285,19 @@ class IntegrationService:
         if row is None:
             return False
         db.delete(row)
+        if provider == LASTFM_PROVIDER:
+            db.execute(
+                delete(LastfmRecentTrack).where(
+                    LastfmRecentTrack.user_id == member_id,
+                    LastfmRecentTrack.is_now_playing.is_(True),
+                )
+            )
         if provider == SPOTIFY_PROVIDER:
+            db.execute(
+                delete(SpotifyMemberNowPlaying).where(
+                    SpotifyMemberNowPlaying.user_id == member_id
+                )
+            )
             db.flush()
             store = LyricsDemandStore(db.connection())
             store.revoke_scopes(member_id, list(SPOTIFY_DISCOVERY_ORIGINS))
@@ -309,6 +331,7 @@ class IntegrationService:
         now-playing row (present ⇒ playing; the poller delete+inserts it) and
         the Spotify member singleton (V45, is_playing flag). The actively
         playing source wins; when both play, the most recently written wins.
+        A row older than NOW_PLAYING_MAX_AGE is ignored.
 
         Provenance: Last.fm connects are unverified usernames, so a Last.fm
         pick carries `source_username` for the public "via Last.fm @x" label.
@@ -322,9 +345,15 @@ class IntegrationService:
         if user is None:
             raise MemberNotFoundError(handle)
 
+        # Both timestamps are server-defaulted and rewritten on every poll.
+        oldest = datetime.now(timezone.utc) - NOW_PLAYING_MAX_AGE
         lastfm = self.lastfm_now_playing(db, user.id)
+        if lastfm is not None and lastfm.created_at < oldest:
+            lastfm = None
         spotify = db.get(SpotifyMemberNowPlaying, user.id)
-        spotify_playing = spotify is not None and bool(spotify.is_playing)
+        spotify_playing = (
+            spotify is not None and bool(spotify.is_playing) and spotify.updated_at >= oldest
+        )
 
         if lastfm is None and not spotify_playing:
             return None
@@ -332,12 +361,7 @@ class IntegrationService:
         pick = "lastfm" if lastfm is not None else "spotify"
         if lastfm is not None and spotify_playing:
             # Both claim to be playing — trust the most recently written cache.
-            # Missing timestamps (defensive; both columns are server-defaulted)
-            # sort oldest so the dated source wins.
-            floor = datetime.min.replace(tzinfo=timezone.utc)
-            lastfm_at = lastfm.created_at or floor
-            spotify_at = spotify.updated_at or floor  # type: ignore[union-attr]
-            pick = "spotify" if spotify_at > lastfm_at else "lastfm"
+            pick = "spotify" if spotify.updated_at > lastfm.created_at else "lastfm"  # type: ignore[union-attr]
 
         if pick == "lastfm":
             assert lastfm is not None
