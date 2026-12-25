@@ -371,12 +371,17 @@ class BucketService:
 
     def reviewed_album_ids(self, db: Session, album_ids: Sequence) -> set:
         """Subset of the given album ids that already have a published review
-        (appear in post_albums). One query, used for the already_reviewed badge."""
+        (post_albums ⋈ posts where status='published', as library_service.list_reviewed).
+        One query, used for the already_reviewed badge — including on the public viewer,
+        so a draft or archived post must never count."""
         if not album_ids:
             return set()
         rows = db.execute(
-            select(post_albums.c.album_id).where(
-                post_albums.c.album_id.in_(list(album_ids))
+            select(post_albums.c.album_id)
+            .join(Post, Post.id == post_albums.c.post_id)
+            .where(
+                post_albums.c.album_id.in_(list(album_ids)),
+                Post.status == "published",
             )
         ).all()
         return {str(r.album_id) for r in rows}

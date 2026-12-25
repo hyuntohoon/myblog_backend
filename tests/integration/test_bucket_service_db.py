@@ -500,21 +500,16 @@ class TestHardDeletePostCascade:
 
 
 class TestAlreadyReviewed:
-    def test_flags_albums_in_post_albums(self, db, svc, album_ids):
-        reviewed_row = db.execute(
-            select(post_albums.c.album_id).limit(1)
-        ).first()
-        reviewed_id = str(reviewed_row[0]) if reviewed_row else None
-
-        # An album that is NOT in post_albums must not be flagged.
-        not_reviewed = next(
-            (a for a in album_ids if a != reviewed_id), album_ids[0]
-        )
-        result = svc.reviewed_album_ids(db, [not_reviewed])
-        assert not_reviewed not in result
-
-        if reviewed_id:
-            assert reviewed_id in svc.reviewed_album_ids(db, [reviewed_id])
+    def test_only_published_posts_count(self, db, svc, album_ids):
+        for album_id, status in zip(album_ids, ("published", "draft", "archived")):
+            post = Post(
+                slug=f"already-reviewed-{status}-{album_id[:8]}", title=status,
+                posted_date=date.today(), status=status,
+            )
+            db.add(post)
+            db.flush()
+            db.execute(post_albums.insert().values(post_id=post.id, album_id=album_id))
+        assert svc.reviewed_album_ids(db, album_ids[:4]) == {album_ids[0]}
 
 
 # ── FEAT-my-buckit-artist (V32): artist membership + type gate + source expansion ──

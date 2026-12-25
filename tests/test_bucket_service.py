@@ -7,7 +7,9 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from sqlalchemy import create_engine, text
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
 from app.services.bucket_service import BucketService, DuplicateItemError
 
@@ -40,3 +42,18 @@ class TestReorderDuplicate:
         with pytest.raises(IntegrityError):
             move()
         db.rollback.assert_called_once()
+
+def test_only_published_posts_count_as_reviewed():
+    published, draft, archived, both = (uuid.UUID(int=i) for i in range(1, 5))
+    engine = create_engine("sqlite://")
+    with Session(engine) as db:
+        db.execute(text("CREATE TABLE posts (id CHAR(32), status TEXT)"))
+        db.execute(text("CREATE TABLE post_albums (post_id CHAR(32), album_id CHAR(32))"))
+        rows = [(published, "published"), (draft, "draft"), (archived, "archived"),
+                (both, "draft"), (both, "published")]
+        for i, (album, status) in enumerate(rows):
+            post = uuid.UUID(int=100 + i).hex
+            db.execute(text("INSERT INTO posts VALUES (:p, :s)"), {"p": post, "s": status})
+            db.execute(text("INSERT INTO post_albums VALUES (:p, :a)"), {"p": post, "a": album.hex})
+        got = BucketService().reviewed_album_ids(db, [published, draft, archived, both])
+    assert got == {str(published), str(both)}
