@@ -258,3 +258,43 @@ def test_disconnect_removes_the_spotify_follow_mirror_and_keeps_manual_tracking(
                   {"u": str(member)})
         s.execute(text("DELETE FROM artists WHERE spotify_id LIKE :p"),
                   {"p": f"{_PREFIX}%"})
+
+
+@pytest.mark.parametrize("provider", [LASTFM_PROVIDER, SPOTIFY_PROVIDER])
+def test_disconnect_while_playing_clears_the_public_now_playing(factory, member, provider):
+    with factory() as s, s.begin():
+        handle = s.execute(text("SELECT handle FROM users WHERE id = :u"),
+                           {"u": str(member)}).scalar_one()
+        if provider == LASTFM_PROVIDER:
+            s.execute(text("INSERT INTO user_integrations (user_id, provider, username, "
+                           "status) VALUES (:u, 'lastfm', 'rj', 'connected')"),
+                      {"u": str(member)})
+            s.execute(text("INSERT INTO lastfm_recent_tracks (user_id, artist_name, "
+                           "track_name, played_at, is_now_playing) VALUES "
+                           "(:u, 'a', 'playing', NULL, true), (:u, 'a', 'played', now(), false)"),
+                      {"u": str(member)})
+        else:
+            s.execute(text("INSERT INTO spotify_member_now_playing (user_id, is_playing, "
+                           "track_name) VALUES (:u, true, 'playing')"), {"u": str(member)})
+    svc = IntegrationService()
+    with factory() as db:
+        assert svc.public_now_playing(db, handle).source == provider
+    with factory() as db:
+        assert svc.disconnect(db, member, provider) is True
+    with factory() as db:
+        assert svc.public_now_playing(db, handle) is None
+        # Scrobble history is the member's own data and stays.
+        kept = db.execute(text("SELECT track_name FROM lastfm_recent_tracks "
+                               "WHERE user_id = :u"), {"u": str(member)}).scalars().all()
+    assert kept == (["played"] if provider == LASTFM_PROVIDER else [])
+
+
+def test_a_now_playing_row_that_missed_its_poll_is_not_public(factory, member):
+    with factory() as s, s.begin():
+        handle = s.execute(text("SELECT handle FROM users WHERE id = :u"),
+                           {"u": str(member)}).scalar_one()
+        s.execute(text("INSERT INTO spotify_member_now_playing (user_id, is_playing, "
+                       "track_name, updated_at) VALUES (:u, true, 'old', "
+                       "now() - interval '21 minutes')"), {"u": str(member)})
+    with factory() as db:
+        assert IntegrationService().public_now_playing(db, handle) is None
