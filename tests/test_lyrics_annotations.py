@@ -14,10 +14,26 @@ docs/design/lyrics-annotations/README.md:
 from __future__ import annotations
 
 from types import SimpleNamespace
+from uuid import UUID
+
+from sqlalchemy import create_engine, text
+from sqlalchemy.orm import Session
+
+from myblog_shared_db.models import (
+    Track,
+    TrackGeniusAnnotation,
+    TrackGeniusSong,
+    TrackLyrics,
+    TrackLyricsTranslation,
+)
 
 from app.api.schemas import LyricsResponse, LyricsSegment
 from app.services.genius_anchor import anchor_fragments, normalize
-from app.services.lyrics_service import attach_annotations, compute_body_fingerprint
+from app.services.lyrics_service import (
+    LyricsService,
+    attach_annotations,
+    compute_body_fingerprint,
+)
 
 
 def _segs(*texts: str) -> list[LyricsSegment]:
@@ -188,3 +204,41 @@ def test_no_rows_leaves_the_field_empty():
     out = _resp(_LYRIC)
     attach_annotations(out, None, [])
     assert out.annotations == []
+
+
+# ── the reader ───────────────────────────────────────────────────────────────
+
+def test_tracks_sharing_a_genius_song_both_show_its_annotations():
+    """The upsert moves a song's annotations to the last track that fetched it (one row
+    per genius_annotation_id), so the reader has to look through every track of the song.
+    SQLite stands in: the query is a plain IN over two tables."""
+    tracks = {  # spotify id → (genius_song_id, match_status)
+        "single": (555, "matched"),
+        "album": (555, "matched"),       # fetched later, owns the rows
+        "wrong-song": (555, "ambiguous"),
+        "missing-a": (0, "not_found"),   # every not_found row shares song id 0
+        "other": (777, "matched"),
+        "never-fetched": None,
+    }
+    with Session(create_engine("sqlite://")) as db:
+        for model in (Track, TrackLyrics, TrackLyricsTranslation, TrackGeniusSong,
+                      TrackGeniusAnnotation):
+            columns = ", ".join(c.name for c in model.__table__.columns)
+            db.execute(text(f"CREATE TABLE {model.__tablename__} ({columns})"))
+        for n, (sid, song) in enumerate(tracks.items(), 1):
+            tid = UUID(int=n).hex
+            db.execute(text("INSERT INTO tracks (id, spotify_id) VALUES (:t, :s)"), {"t": tid, "s": sid})
+            if song is not None:
+                db.execute(text("INSERT INTO track_genius_songs (track_id, genius_song_id, match_status) "
+                                "VALUES (:t, :g, :m)"), {"t": tid, "g": song[0], "m": song[1]})
+        for aid, owner, ordinal in ((11, 2, 2), (10, 2, 1), (20, 5, 1)):
+            db.execute(text("INSERT INTO track_genius_annotations (genius_annotation_id, track_id, "
+                            "fragment, referent_ordinal, translation_status, votes_total) "
+                            "VALUES (:a, :t, 'x', :o, 'pending', 0)"),
+                       {"a": aid, "t": UUID(int=owner).hex, "o": ordinal})
+        got = {
+            sid: [a.id for a in LyricsService().get_normalized(db, spotify_track_id=sid).annotations]
+            for sid in tracks
+        }
+    assert got == {"single": [10, 11], "album": [10, 11], "wrong-song": [], "missing-a": [],
+                   "other": [20], "never-fetched": []}
