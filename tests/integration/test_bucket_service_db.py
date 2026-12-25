@@ -236,6 +236,31 @@ class TestReorder:
         assert str(i1.bucket_id) == str(b1.id)
         assert i1.position == 0
 
+    @pytest.mark.parametrize("kind", ["album", "track"])
+    def test_move_onto_a_duplicate_is_refused_and_changes_nothing(
+        self, db, svc, album_ids, user_id, kind
+    ):
+        if kind == "track":
+            track_id = db.scalar(select(Track.id).where(Track.album_id == album_ids[0]).limit(1))
+            ref = {"item_type": "track", "track_id": str(track_id)}
+        else:
+            ref = {"album_id": album_ids[0]}
+        src = svc.create_bucket(db, user_id, name="from")
+        dst = svc.create_bucket(db, user_id, name="to")
+        moved = svc.add_item(db, user_id, str(src.id), **ref)
+        there = svc.add_item(db, user_id, str(dst.id), **ref)
+        other = svc.add_item(db, user_id, str(dst.id), album_id=album_ids[1])
+        before = {i.id: (i.bucket_id, i.position) for i in (moved, there, other)}
+
+        with pytest.raises(DuplicateItemError):
+            svc.reorder(db, user_id, [
+                {"id": str(src.id), "item_ids": []},
+                {"id": str(dst.id), "item_ids": [str(other.id), str(moved.id), str(there.id)]},
+            ])
+
+        db.expire_all()
+        assert {i.id: (i.bucket_id, i.position) for i in (moved, there, other)} == before
+
 
 class TestDoneBucketConstraint:
     def test_at_most_one_done_bucket(self, db, svc, user_id):

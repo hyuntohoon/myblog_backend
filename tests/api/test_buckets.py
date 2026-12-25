@@ -1180,6 +1180,22 @@ class TestReorder:
         assert resp.status_code == 400
         app.dependency_overrides.clear()
 
+    def test_reorder_onto_a_duplicate_returns_409(self, client, app):
+        # The front matches on this body — it is the one add_item's duplicate returns.
+        svc = MagicMock()
+        svc.reorder.side_effect = DuplicateItemError()
+        _override(app, svc)
+
+        resp = client.put(
+            "/api/buckets/reorder",
+            json={"buckets": [{"id": "bk-2", "item_ids": ["it-1"]}]},
+        )
+
+        assert resp.status_code == 409
+        assert resp.json() == {"detail": "Item already in this bucket"}
+        svc.get_bucket.assert_not_called()  # no research enqueue after a refused move
+        app.dependency_overrides.clear()
+
 
 class TestNestedTree:
     def test_child_nests_under_parent_not_at_top_level(self, client, app):
