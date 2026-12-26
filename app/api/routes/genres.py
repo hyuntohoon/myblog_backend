@@ -2,11 +2,13 @@
 import logging
 from typing import Dict
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy.orm import Session
 
 from app.api.schemas import (
     CreateGenreRequest,
+    GenreAlbumItem,
+    GenreAlbumsResponse,
     GenreEdge,
     GenreNode,
     GenreRootSlim,
@@ -79,6 +81,35 @@ def genre_roots(
             )
             for g in roots
         ]
+    )
+
+
+@router.get("/{slug}/albums", response_model=GenreAlbumsResponse)
+def genre_albums(
+    slug: str,
+    response: Response,
+    limit: int = Query(12, ge=1, le=48),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+    svc: GenreService = Depends(get_genre_service),
+):
+    try:
+        albums, total = svc.list_albums(db, slug, limit=limit, offset=offset)
+    except GenreNotFoundError:
+        raise HTTPException(status_code=404, detail="Genre not found")
+    response.headers["Cache-Control"] = GENRE_CACHE_CONTROL
+    return GenreAlbumsResponse(
+        items=[
+            GenreAlbumItem(
+                id=str(a.id),
+                title=a.title,
+                cover_url=a.cover_url,
+                release_date=a.release_date,
+                artist_names=[artist.name for artist in a.artists],
+            )
+            for a in albums
+        ],
+        total=total,
     )
 
 
