@@ -102,7 +102,7 @@ class GenreService:
             select(Album)
             .join(AlbumGenre, AlbumGenre.album_id == Album.id)
             .where(AlbumGenre.genre_id == genre_id)
-            
+            .options(selectinload(Album.artists))
             .order_by(
                 case((AlbumGenre.confidence == "high", 0), else_=1),
                 Album.popularity.desc().nulls_last(),

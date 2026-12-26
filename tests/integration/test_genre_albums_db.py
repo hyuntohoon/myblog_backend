@@ -94,6 +94,26 @@ def test_pages_do_not_overlap_and_keep_the_total(db, tagged):
     assert total_1 == total_2 == 4
 
 
+def test_ties_go_to_the_newer_album_then_a_fixed_order(db, tagged):
+    ids = tagged.album_ids
+    db.execute(text("UPDATE albums SET popularity = 50 WHERE id = ANY(CAST(:i AS uuid[]))"), {"i": ids})
+    # Two and Three share a date, so only `id` can order them; Five is newest.
+    db.execute(text("UPDATE albums SET release_date = '2020-01-01' WHERE id = ANY(CAST(:i AS uuid[]))"), {"i": ids[1:3]})
+    db.execute(text("UPDATE albums SET release_date = '2025-01-01' WHERE id = :a"), {"a": ids[4]})
+    # Rewrite the row that must come first last, so storage order is the wrong one.
+    db.execute(text("UPDATE albums SET title = title WHERE id = :a"), {"a": ids[1]})
+    svc = GenreService()
+
+    pages = [svc.list_albums(db, "fixture-genre-1", limit=1, offset=o)[0] for o in range(4)]
+
+    assert [_titles(p) for p in pages] == [
+        ["Fixture Album Five"],
+        ["Fixture Album Two"],
+        ["Fixture Album Three"],
+        ["Fixture Album One"],
+    ]
+
+
 def test_total_matches_the_count_on_the_genre_map(db, tagged):
     svc = GenreService()
     _, total = svc.list_albums(db, "fixture-genre-1", limit=1, offset=0)

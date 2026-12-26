@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import date
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -94,9 +95,11 @@ class TestGenreAlbums:
         a = MagicMock()
         a.id, a.title = "alb-1", "Midnights"
         a.cover_url, a.release_date = "https://x/1.jpg", date(2022, 10, 21)
-        artist = MagicMock()
-        artist.name = "Taylor Swift"
-        a.artists = [artist]
+        a.artists = [
+            SimpleNamespace(name="Lana Del Rey", popularity=80),
+            SimpleNamespace(name="Unknown", popularity=None),
+            SimpleNamespace(name="Taylor Swift", popularity=99),
+        ]
         return a
 
     def test_returns_a_page_and_the_total(self, client, app):
@@ -114,7 +117,7 @@ class TestGenreAlbums:
                     "title": "Midnights",
                     "cover_url": "https://x/1.jpg",
                     "release_date": "2022-10-21",
-                    "artist_names": ["Taylor Swift"],
+                    "artist_names": ["Taylor Swift", "Lana Del Rey", "Unknown"],
                 }
             ],
             "total": 3498,
@@ -135,7 +138,7 @@ class TestGenreAlbums:
         assert "Cache-Control" not in resp.headers
         app.dependency_overrides.clear()
 
-    @pytest.mark.parametrize("query", ["limit=0", "limit=49", "offset=-1"])
+    @pytest.mark.parametrize("query", ["limit=0", "limit=49", "offset=-1", "offset=99999999999999999999"])
     def test_out_of_range_page_is_422(self, client, app, query):
         svc = MagicMock()
         _override(app, svc)

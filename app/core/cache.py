@@ -14,6 +14,6 @@ the longer detail-tier TTL.
 """
 from __future__ import annotations
 
-# Genre taxonomy reads (/api/genres/tree, /api/genres/roots): near-static,
+# Genre taxonomy reads (/api/genres/tree, /roots, /{slug}/albums): near-static,
 # owner-edited. Same value as the music twin's DETAIL_CACHE_CONTROL.
 GENRE_CACHE_CONTROL = "public, max-age=300, stale-while-revalidate=120"
