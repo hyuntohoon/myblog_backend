@@ -34,6 +34,8 @@ DAY = 24 * 60 * 60
 # listed here are still reported, unlabelled — the page must not hide a queue
 # because the catalog has not heard of it.
 TRANSLATION_WORK_TABLE = "lyrics_translation_work"
+# These name the prompt and schema, not the engine: the Sonnet worker keeps them and
+# the real model is in the `model` column (FEAT-lyrics-sonnet-local).
 GPT_LYRICS_VERSION = "chatgpt/lyrics-ko-v1"
 GPT_GENIUS_VERSION = "chatgpt/genius-ko-v1"
 CLAUDE_DEMAND_VERSION = "claude.sonnet/v2"
@@ -51,8 +53,8 @@ class TranslationVersion:
 
 
 TRANSLATION_VERSIONS: Tuple[TranslationVersion, ...] = (
-    TranslationVersion(GPT_LYRICS_VERSION, "GPT lyrics translation", frozen=False),
-    TranslationVersion(GPT_GENIUS_VERSION, "GPT Genius annotation translation", frozen=False),
+    TranslationVersion(GPT_LYRICS_VERSION, "Lyrics translation (local worker)", frozen=False),
+    TranslationVersion(GPT_GENIUS_VERSION, "Genius annotation translation (local worker)", frozen=False),
     # OPS-project-stabilization Step 2D froze the Claude demand rows.
     TranslationVersion(CLAUDE_DEMAND_VERSION, "Claude demand translation (legacy)", frozen=True),
 )
@@ -160,12 +162,12 @@ QUEUES: Tuple[QueueDef, ...] = (
             FROM genre_backfill_requests GROUP BY 1
         """,
     ),
-    # The GPT worker's other two inputs (gpt_queue_worker.CANDIDATES): manual
+    # The translation worker's other two inputs (gpt_queue_worker.CANDIDATES): manual
     # lyrics requests and pending Genius annotations. Rows the worker's filter
     # can never pick up are counted under a separate `*_ineligible` state, so a
     # permanent backlog does not read as a stuck worker. The retired Claude pollers
     # drained the same tables, so the RFC's Step 1 table C called them frozen; they
-    # are not — the GPT worker reads and publishes to both since 2026-10-09.
+    # are not — the translation worker reads and publishes to both since 2026-10-09.
     QueueDef(
         key="track_lyrics_translations",
         table="track_lyrics_translations",
@@ -252,7 +254,7 @@ HEARTBEATS_SQL = """
 
 
 Group = Literal["aws_schedule", "aws_scheduler", "aws_queue_message", "local_agent", "other_scheduler"]
-Location = Literal["aws", "mac", "github"]
+Location = Literal["aws", "mac", "windows", "github"]
 DeclaredState = Literal["active", "disabled", "obsolete", "manual_only", "consumer_only", "dropped"]
 
 
@@ -271,15 +273,16 @@ class JobDef:
     queue_keys: Tuple[str, ...] = ()
     ai_provider: Optional[str] = None
     note: Optional[str] = None
-    # Local agents: the short launchd label (`com.myblog.` removed) the agent
-    # writes as `automation_heartbeats.agent_key`. EventBridge rows: the rule
-    # name the AWS adapter reads (2d). Both carry the staleness bound.
+    # Local agents: the short launchd label (`com.myblog.` removed) or Windows task
+    # name (`MyBlog\` removed) the agent writes as `automation_heartbeats.agent_key`.
+    # EventBridge rows: the rule name the AWS adapter reads (2d). Both carry the
+    # staleness bound.
     heartbeat_key: Optional[str] = None
     aws_rule: Optional[str] = None
     interval_seconds: Optional[int] = None  # EventBridge rows: the nominal schedule gap
     stale_after_seconds: Optional[int] = None
     # Step 3b: "pause" exactly on myblog_shared_db.automation.PAUSABLE_JOB_KEYS — the
-    # keys the worker and the GPT worker honour. Step 3c: "run" exactly on
+    # keys the worker and the translation worker honour. Step 3c: "run" exactly on
     # RUNNABLE_JOB_KEYS — the worker crons whose invoke payload the shared map holds.
     # Derived, never listed by hand.
     controls: Tuple[str, ...] = field(default=())
@@ -329,16 +332,25 @@ def _message(key: str, name: str, producers: str, *, state: DeclaredState = "act
     )
 
 
-def _agent(key: str, name: str, purpose: str, schedule: str, interval_seconds: int, *, state: DeclaredState, drains=(), queue_keys=(), ai_provider=None, note=None, executor="launchd on the owner's Mac"):
+# Where a local agent runs: the scheduler's name for its job (a prefix of the key), and
+# the executor text.
+_LOCAL_SCHEDULERS = {
+    "mac": ("launchd com.myblog.", "launchd on the owner's Mac"),
+    "windows": ("Task Scheduler MyBlog\\", "Task Scheduler on the owner's Windows PC"),
+}
+
+
+def _agent(key: str, name: str, purpose: str, schedule: str, interval_seconds: int, *, state: DeclaredState, drains=(), queue_keys=(), ai_provider=None, note=None, location: Literal["mac", "windows"] = "mac"):
+    scheduler, executor = _LOCAL_SCHEDULERS[location]
     return JobDef(
         key=key,
         group="local_agent",
         name=name,
         purpose=purpose,
-        trigger=f"launchd com.myblog.{key} · {schedule}",
+        trigger=f"{scheduler}{key} · {schedule}",
         timezone="Asia/Seoul",
         executor=executor,
-        location="mac",
+        location=location,
         declared_state=state,
         drains=tuple(drains),
         queue_keys=tuple(queue_keys),
@@ -396,14 +408,14 @@ JOBS: Tuple[JobDef, ...] = (
     _message("sqs_genius_fetch_album", "Genius fetch for one album", "local research-poller nudge"),
     _message("sqs_manual_overrides", "Lyrics reassessment / demand source / artist photo with overrides", "no producer on main", state="manual_only"),
     _message("sqs_dropped_jobs", "isrc_backfill / youtube_ref_refresh / disc_no_backfill", "no producer", state="dropped", note="The consumer has no branch for these: logged as \"Unknown message format\" and deleted unrun. Only a direct Lambda invoke runs them."),
-    # ── C/D. Local launch agents (owner's Mac) ─────────────────────────────────
-    _agent("gpt-translate-poller", "GPT translation worker", "Translate lyrics and Genius annotations with the local GPT worker", "every 60 s", 60, state="active", drains=(TRANSLATION_WORK_TABLE, "track_lyrics_translations", "track_genius_annotations", "lyrics_album_tracks"), queue_keys=_GPT_QUEUES, ai_provider="OpenAI ChatGPT plan (local worker)", note="Plan usage on chatgpt.com is external; the page can only show the worker's own totals."),
+    # ── C/D. Local agents (owner's Mac and Windows PC) ─────────────────────────
+    _agent("gpt-translate-poller", "Translation worker", "Translate lyrics and Genius annotations with Claude Sonnet", "every 5 min", 300, location="windows", state="active", drains=(TRANSLATION_WORK_TABLE, "track_lyrics_translations", "track_genius_annotations", "lyrics_album_tracks"), queue_keys=_GPT_QUEUES, ai_provider="Claude CLI (subscription)", note="Runs only while the PC is on and the owner is signed in. Subscription usage is external; the page can only show the worker's own totals."),
     _agent("buckit-nightly", "Buckit nightly drafts", "Draft reports from checked review-bucket memos", "daily 03:00", DAY, state="active", ai_provider="Claude CLI (subscription)", note="Reloaded 2026-10-15 with the OPS-project-stabilization Step 2D subscription-guard fix (shared_db #87)."),
     _agent("research-poller", "Album research poller", "Drain album research requests", "every 60 s", 60, state="active", drains=("album_research",), queue_keys=("album_research",), ai_provider="Claude CLI (subscription)", note="Reloaded 2026-10-15 with the OPS-project-stabilization Step 2D subscription-guard fix (shared_db #87)."),
     _agent("genre-heal-poller", "Genre heal poller", "Drain 장르 채우기 requests through the genre backfill pipeline", "every 30 min", 1800, state="active", drains=("genre_backfill_requests",), queue_keys=("genre_backfill_requests",), ai_provider="Claude CLI (subscription)", note="Reloaded 2026-10-15 with the OPS-project-stabilization Step 2D subscription-guard fix (shared_db #87)."),
     _agent("genre-backfill", "Genre backfill", "Daily genre pipeline over the catalog (shared_db backfill_genres.py)", "daily 04:00", DAY, state="active", ai_provider="Claude CLI (subscription)", note="Reloaded 2026-10-15 (OPS-project-stabilization Step 2D). Not yet wrapped by automation_heartbeat.py, so it reports no liveness."),
-    _agent("lyrics-translate-poller", "Legacy lyrics translation poller", "Legacy Claude lyrics translation", "every 60 s", 60, state="obsolete", drains=("track_lyrics_translations", TRANSLATION_WORK_TABLE), queue_keys=(translation_queue_key(CLAUDE_DEMAND_VERSION),), ai_provider="Claude CLI (subscription)", note="Retired by Chat translation: uninstalled, and the script returns before DB work. The GPT worker now drains track_lyrics_translations; the claude.sonnet/v2 work rows stay frozen."),
-    _agent("genius-translate-poller", "Legacy Genius translation poller", "Legacy Claude Genius annotation translation", "every 60 s", 60, state="obsolete", drains=("track_genius_annotations",), ai_provider="Claude CLI (subscription)", note="Retired: uninstalled, and the script returns before DB work. The GPT worker now drains its table."),
+    _agent("lyrics-translate-poller", "Legacy lyrics translation poller", "Legacy Claude lyrics translation", "every 60 s", 60, state="obsolete", drains=("track_lyrics_translations", TRANSLATION_WORK_TABLE), queue_keys=(translation_queue_key(CLAUDE_DEMAND_VERSION),), ai_provider="Claude CLI (subscription)", note="Retired by Chat translation: uninstalled, and the script returns before DB work. The translation worker now drains track_lyrics_translations; the claude.sonnet/v2 work rows stay frozen."),
+    _agent("genius-translate-poller", "Legacy Genius translation poller", "Legacy Claude Genius annotation translation", "every 60 s", 60, state="obsolete", drains=("track_genius_annotations",), ai_provider="Claude CLI (subscription)", note="Retired: uninstalled, and the script returns before DB work. The translation worker now drains its table."),
     # ── E. Other schedulers ────────────────────────────────────────────────────
     JobDef(
         key="verifier_drift",
@@ -688,12 +700,12 @@ QUEUE_DETAILS: Dict[str, QueueDetailDef] = {
             WHERE x.status = 'requested' AND t.spotify_id IS NOT NULL
             ORDER BY x.requested_at, x.track_id LIMIT :limit
         """,
-        # The GPT worker publishes album-demand translations into this table too
+        # The translation worker publishes album-demand translations into this table too
         # (gpt_translation_store._publish inserts them straight as 'done', with
         # requested_at = translated_at), so those are excluded from "entered" and
         # "left" cannot tell a drained request from a publish.
-        entered_basis="Requests made in the window (results the GPT worker published without a request are excluded).",
-        left_basis="Not measurable: GPT album translations publish into this table too, so a finished row cannot be told apart from a drained request.",
+        entered_basis="Requests made in the window (results the translation worker published without a request are excluded).",
+        left_basis="Not measurable: album-demand translations publish into this table too, so a finished row cannot be told apart from a drained request.",
         wait_basis="Since the request was made.",
         reasons_note=_RAW_ERROR_ONLY,
     ),
