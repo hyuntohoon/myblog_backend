@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+from datetime import date
+from types import SimpleNamespace
 from unittest.mock import MagicMock
+
+import pytest
 
 from app.di import get_genre_service
 from app.services.genre_service import (
@@ -84,6 +88,66 @@ class TestGenreRoots:
 
         assert resp.status_code == 200
         assert resp.headers["Cache-Control"] == "public, max-age=300, stale-while-revalidate=120"
+
+
+class TestGenreAlbums:
+    def _album(self):
+        a = MagicMock()
+        a.id, a.title = "alb-1", "Midnights"
+        a.cover_url, a.release_date = "https://x/1.jpg", date(2022, 10, 21)
+        a.artists = [
+            SimpleNamespace(name="Lana Del Rey", popularity=80),
+            SimpleNamespace(name="Unknown", popularity=None),
+            SimpleNamespace(name="Taylor Swift", popularity=99),
+        ]
+        return a
+
+    def test_returns_a_page_and_the_total(self, client, app):
+        svc = MagicMock()
+        svc.list_albums.return_value = ([self._album()], 3498)
+        _override(app, svc)
+
+        resp = client.get("/api/genres/pop/albums?limit=6&offset=12")
+
+        assert resp.status_code == 200
+        assert resp.json() == {
+            "items": [
+                {
+                    "id": "alb-1",
+                    "title": "Midnights",
+                    "cover_url": "https://x/1.jpg",
+                    "release_date": "2022-10-21",
+                    "artist_names": ["Taylor Swift", "Lana Del Rey", "Unknown"],
+                }
+            ],
+            "total": 3498,
+        }
+        assert resp.headers["Cache-Control"] == "public, max-age=300, stale-while-revalidate=120"
+        assert svc.list_albums.call_args.args[1] == "pop"
+        assert svc.list_albums.call_args.kwargs == {"limit": 6, "offset": 12}
+        app.dependency_overrides.clear()
+
+    def test_unknown_genre_is_404_and_not_cached(self, client, app):
+        svc = MagicMock()
+        svc.list_albums.side_effect = GenreNotFoundError("nope")
+        _override(app, svc)
+
+        resp = client.get("/api/genres/nope/albums")
+
+        assert resp.status_code == 404
+        assert "Cache-Control" not in resp.headers
+        app.dependency_overrides.clear()
+
+    @pytest.mark.parametrize("query", ["limit=0", "limit=49", "offset=-1", "offset=99999999999999999999"])
+    def test_out_of_range_page_is_422(self, client, app, query):
+        svc = MagicMock()
+        _override(app, svc)
+
+        resp = client.get(f"/api/genres/pop/albums?{query}")
+
+        assert resp.status_code == 422
+        svc.list_albums.assert_not_called()
+        app.dependency_overrides.clear()
 
 
 class TestGenreTree:

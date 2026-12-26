@@ -1090,6 +1090,22 @@ class GenreRootsResponse(BaseModel):
     genres: List[GenreRootSlim]
 
 
+class GenreAlbumItem(BaseModel):
+    id: str
+    title: str
+    cover_url: Optional[str] = None
+    release_date: Optional[date] = None
+    artist_names: List[str] = Field(default_factory=list)
+
+
+class GenreAlbumsResponse(BaseModel):
+    """One page of the albums tagged with a genre. `total` is the same number
+    the genre map shows as that genre's `album_count`."""
+
+    items: List[GenreAlbumItem]
+    total: int
+
+
 class CreateGenreRequest(BaseModel):
     slug: str = Field(min_length=1)
     label: str = Field(min_length=1)

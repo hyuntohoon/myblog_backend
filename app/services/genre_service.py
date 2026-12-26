@@ -3,11 +3,11 @@ from __future__ import annotations
 
 from typing import Any, List, Optional
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
-from myblog_shared_db.models import AlbumGenre, Genre, genre_edges_table
+from myblog_shared_db.models import Album, AlbumGenre, Genre, genre_edges_table
 
 # Sentinel for "argument not provided" — lets update() tell an omitted field apart
 # from an explicit clear (mirrors bucket_service._UNSET). The route strips unsent
@@ -78,6 +78,41 @@ class GenreService:
             )
         ).all()
         return [(str(f), str(t), ty) for f, t, ty in rows]
+
+    def list_albums(
+        self, db: Session, slug: str, *, limit: int, offset: int
+    ) -> tuple[List[Album], int]:
+        """One page of the albums tagged with this genre, and how many there are.
+
+        Same rows as `album_count` (direct tags, every confidence), so the list
+        never disagrees with the number beside the genre. Sure labels come
+        first, then the best-known albums; `id` keeps pages from overlapping.
+        """
+        genre_id = db.execute(
+            select(Genre.id).where(Genre.slug == slug)
+        ).scalar_one_or_none()
+        if genre_id is None:
+            raise GenreNotFoundError(slug)
+        total = db.execute(
+            select(func.count(AlbumGenre.album_id)).where(
+                AlbumGenre.genre_id == genre_id
+            )
+        ).scalar_one()
+        albums = db.execute(
+            select(Album)
+            .join(AlbumGenre, AlbumGenre.album_id == Album.id)
+            .where(AlbumGenre.genre_id == genre_id)
+            .options(selectinload(Album.artists))
+            .order_by(
+                case((AlbumGenre.confidence == "high", 0), else_=1),
+                Album.popularity.desc().nulls_last(),
+                Album.release_date.desc().nulls_last(),
+                Album.id,
+            )
+            .limit(limit)
+            .offset(offset)
+        ).scalars().all()
+        return list(albums), int(total)
 
     def get(self, db: Session, genre_id: str) -> Optional[Genre]:
         return db.query(Genre).filter(Genre.id == genre_id).first()

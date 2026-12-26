@@ -3377,6 +3377,76 @@
         "title": "FillGenresResponse",
         "type": "object"
       },
+      "GenreAlbumItem": {
+        "properties": {
+          "artist_names": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Artist Names",
+            "type": "array"
+          },
+          "cover_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cover Url"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "release_date": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Release Date"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title"
+        ],
+        "title": "GenreAlbumItem",
+        "type": "object"
+      },
+      "GenreAlbumsResponse": {
+        "description": "One page of the albums tagged with a genre. `total` is the same number\nthe genre map shows as that genre's `album_count`.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/GenreAlbumItem"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total"
+        ],
+        "title": "GenreAlbumsResponse",
+        "type": "object"
+      },
       "GenreEdge": {
         "description": "A tier-1 relationship edge (FEAT-genre-subgenres). Drives the /genres\nego-view + the related-review recommendation. `type` \u2208 influenced_by | related\n| parent (the multi-parent fallback, unused in v1).",
         "properties": {
@@ -8927,6 +8997,72 @@
           }
         ],
         "summary": "Update Genre",
+        "tags": [
+          "genres"
+        ]
+      }
+    },
+    "/api/genres/{slug}/albums": {
+      "get": {
+        "operationId": "genre_albums_api_genres__slug__albums_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "title": "Slug",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 12,
+              "maximum": 48,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "maximum": 100000,
+              "minimum": 0,
+              "title": "Offset",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GenreAlbumsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Genre Albums",
         "tags": [
           "genres"
         ]
