@@ -40,6 +40,9 @@ class PostRepository:
             .first()
         )
 
+    def title_exists(self, db: Session, title: str) -> bool:
+        return db.query(Post.id).filter(Post.title == title).first() is not None
+
     def create(
         self,
         db: Session,
