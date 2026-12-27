@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import date
 from typing import List, Optional, Union
 import re
+from uuid import uuid4
 
 from sqlalchemy.orm import Session
 
@@ -26,7 +27,7 @@ _MISSING = object()  # sentinel so callers can distinguish "not provided" from N
 
 
 class DuplicateSlugError(Exception):
-    """Raised when a new post's title would collide with an existing slug.
+    """Raised when a post with the same title already exists.
 
     The route layer maps this to HTTP 409 so the frontend can surface the
     backend message verbatim and ask the user to change the title.
@@ -36,7 +37,8 @@ class DuplicateSlugError(Exception):
 class PostService:
     """
     - 섹션(STAB-5): 이름이 오면 시드된 섹션에서 조회, 없으면 거부 (get-or-create 제거)
-    - 슬러그: 제목에서 생성, 중복이면 DuplicateSlugError (자동 suffix 없음)
+    - 슬러그: 제목에서 생성. 같은 제목이 있으면 DuplicateSlugError, 제목은 다른데
+      슬러그만 겹치면 짧은 suffix를 붙임
     - 트랜잭션: service 레벨에서 한 번에 commit
     """
 
@@ -132,12 +134,15 @@ class PostService:
         # 1c) 편집 장르(sub-genre) 처리 — id→Genre 해석, unknown 거부 (태그와 동일).
         genre_objs = self._resolve_genres(db, genre_ids)
 
-        # 2) 슬러그 생성 + 중복 시 hard block
+        # 2) 슬러그 생성. 같은 제목은 hard block. 한글은 슬러그에서 빠지므로 다른
+        # 제목끼리도 겹친다 (전부 한글이면 모두 "untitled") — 그때는 suffix로 구분.
         slug = slugify_title(title)
         if self.post_repo.get_by_slug(db, slug):
-            raise DuplicateSlugError(
-                f'이미 같은 제목의 글이 있습니다 (slug="{slug}"). 제목을 바꿔주세요.'
-            )
+            if self.post_repo.title_exists(db, title.strip()):
+                raise DuplicateSlugError(
+                    f'이미 같은 제목의 글이 있습니다 (slug="{slug}"). 제목을 바꿔주세요.'
+                )
+            slug = f"{slug}-{uuid4().hex[:8]}"
 
         # 3) 평점-only면 search_index = False
         search_index = body_mdx is not None and len(body_mdx.strip()) > 0
