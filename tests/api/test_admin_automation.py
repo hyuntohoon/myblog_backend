@@ -88,7 +88,7 @@ class TestCatalog:
     @pytest.mark.parametrize(
         ("key", "bound"),
         [
-            ("gpt-translate-poller", 900),     # 2 × 60 s → minimum 15 min
+            ("gpt-translate-poller", 900),     # 2 × 5 min → minimum 15 min
             ("research-poller", 900),
             ("genre-heal-poller", 3600),       # 2 × 30 min
             ("buckit-nightly", 172800),        # daily → 48 h
@@ -106,6 +106,20 @@ class TestCatalog:
         for j in catalog.JOBS:
             for k in j.queue_keys:
                 assert k in known, (j.key, k)
+
+    def test_only_the_translation_worker_runs_on_windows(self):
+        # The task name is what scripts/install_gpt_translation_worker.py registers.
+        assert [j.key for j in catalog.JOBS if j.location == "windows"] == ["gpt-translate-poller"]
+        job = next(j for j in catalog.JOBS if j.key == "gpt-translate-poller")
+        assert job.trigger == "Task Scheduler MyBlog\\gpt-translate-poller · every 5 min"
+        assert job.executor == "Task Scheduler on the owner's Windows PC"
+        mac = next(j for j in catalog.JOBS if j.key == "research-poller")
+        assert (mac.location, mac.trigger) == ("mac", "launchd com.myblog.research-poller · every 60 s")
+
+    def test_snapshot_carries_the_windows_location(self):
+        snap = assemble(_db([_hb("gpt-translate-poller", 60)]), fallback_now=NOW)
+        job = _job(snap, "gpt-translate-poller")
+        assert (job.location, job.liveness.status) == ("windows", "fresh")
 
     def test_gpt_worker_owns_all_three_of_its_inputs(self):
         # gpt_queue_worker.CANDIDATES reads requested lyrics rows and pending Genius
@@ -205,7 +219,7 @@ class TestAssembleWithDb:
     def test_aws_and_sqs_rows_stay_unknown(self):
         snap = assemble(_db([_hb("gpt-translate-poller", 10)]), fallback_now=NOW)
         for j in snap.jobs:
-            if j.location != "mac":
+            if j.group != "local_agent":
                 assert j.liveness.status == "unknown", j.key
 
     def test_uncatalogued_heartbeat_is_listed_but_not_attached(self):

@@ -1776,6 +1776,7 @@
             "enum": [
               "aws",
               "mac",
+              "windows",
               "github"
             ],
             "title": "Location",
