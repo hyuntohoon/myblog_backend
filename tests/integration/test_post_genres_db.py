@@ -27,7 +27,7 @@ from tests.integration.catalog import seed_catalog
 from app.repositories.post_repository import PostRepository
 from app.repositories.section_repository import SectionRepository
 from app.repositories.tag_repository import TagRepository
-from app.services.post_service import PostService
+from app.services.post_service import DuplicateSlugError, PostService
 from myblog_shared_db.models import Genre, post_genres_table
 
 TEST_DB_URL = os.environ.get("TEST_DB_URL")
@@ -155,3 +155,13 @@ class TestPostGenres:
             status="draft", genre_ids=[],
         )
         assert content_sync.derive_subgenres(db, str(p.id)) == []
+
+
+def test_two_korean_titles_both_save_but_the_same_one_does_not(db, svc):
+    # Hangul never reaches the slug, so every all-Korean title is "untitled".
+    first = svc.create(db, title="비 오는 날 (W5)", posted_date=date.today(), status="draft")
+    second = svc.create(db, title="눈 오는 날 (W5)", posted_date=date.today(), status="draft")
+
+    assert first.slug != second.slug
+    with pytest.raises(DuplicateSlugError):
+        svc.create(db, title="눈 오는 날 (W5)", posted_date=date.today(), status="draft")

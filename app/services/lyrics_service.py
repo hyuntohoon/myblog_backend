@@ -20,7 +20,7 @@ import logging
 import re
 from typing import List, Optional
 
-from sqlalchemy import func
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from myblog_shared_db.models import (
@@ -319,12 +319,22 @@ class LyricsService:
         # track_genius_songs before track_genius_annotations. Annotations without a
         # parent row would be invisible here, so the writer must never create them
         # in the other order.
+        #
+        # Read through every track matched to the same Genius song, not just this one:
+        # genius_annotation_id is the primary key, so when a second catalog track (single
+        # and album version) fetches the same song the upsert moves the rows to it. Only
+        # "matched" rows carry annotations — a not_found row stores genius_song_id 0.
         arows = (
             db.query(TrackGeniusAnnotation)
-            .filter(TrackGeniusAnnotation.track_id == track_id)
+            .filter(TrackGeniusAnnotation.track_id.in_(
+                select(TrackGeniusSong.track_id).where(
+                    TrackGeniusSong.genius_song_id == grow.genius_song_id,
+                    TrackGeniusSong.match_status == "matched",
+                )
+            ))
             .order_by(TrackGeniusAnnotation.referent_ordinal)
             .all()
-        ) if grow is not None else []
+        ) if grow is not None and grow.match_status == "matched" else []
         attach_annotations(out, grow, arows)
 
         if out.availability != "ok":
