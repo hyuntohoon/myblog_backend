@@ -79,7 +79,7 @@ def compute_source_fingerprint(normalizer_version: int, segments: List[LyricsSeg
 def attach_translation(out: LyricsResponse, trow: Optional[TrackLyricsTranslation]) -> None:
     """Additive translation view on an availability=="ok" payload.
 
-    text_ko is populated only on done + fingerprint match; any mismatch (re-matched
+    text_ko and cont are populated only on done + fingerprint match; any mismatch (re-matched
     source, normalizer bump, missing stored segments) reads as "stale" with text_ko
     omitted — the viewer then offers re-request instead of showing a misaligned
     translation. Stored gap entries ("") stay omitted (text_ko=None).
@@ -94,11 +94,15 @@ def attach_translation(out: LyricsResponse, trow: Optional[TrackLyricsTranslatio
         if trow.source_fingerprint != current or not stored:
             status = "stale"
         else:
-            by_i = {s.get("i"): s.get("text_ko") for s in stored if isinstance(s, dict)}
+            by_i = {s.get("i"): s for s in stored if isinstance(s, dict)}
             for seg in out.segments:
-                ko = by_i.get(seg.i)
+                row = by_i.get(seg.i, {})
+                ko = row.get("text_ko")
                 if ko:
                     seg.text_ko = ko
+                # Only a literal true is a mark; a bad value never fails the read.
+                if row.get("cont") is True:
+                    seg.cont = True
     out.translation = LyricsTranslationInfo(status=status, origin=trow.origin, lang=trow.lang)
 
 

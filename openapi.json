@@ -3995,6 +3995,17 @@
       },
       "LyricsSegment": {
         "properties": {
+          "cont": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cont"
+          },
           "i": {
             "title": "I",
             "type": "integer"

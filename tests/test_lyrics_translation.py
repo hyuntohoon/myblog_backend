@@ -103,6 +103,29 @@ class TestAttachTranslation:
         assert out.segments[1].text_ko is None  # stored gap "" stays omitted
         assert out.segments[2].text_ko == "한국어 line two"
 
+    def test_done_attaches_only_literal_true_marks(self):
+        out = _ok_payload()
+        row = _done_row(out)
+        row.segments[0]["cont"] = 1      # truthy, but not the mark
+        row.segments[1]["cont"] = "true"
+        row.segments[2]["cont"] = True
+        attach_translation(out, row)
+        assert [s.cont for s in out.segments] == [None, None, True]
+
+    def test_stale_translation_omits_marks(self):
+        out = _ok_payload()
+        row = _done_row(out, source_fingerprint="deadbeef")
+        row.segments[2]["cont"] = True
+        attach_translation(out, row)
+        assert all(s.cont is None for s in out.segments)
+
+    def test_unfinished_translation_omits_marks(self):
+        out = _ok_payload()
+        row = _done_row(out, status="requested")
+        row.segments[2]["cont"] = True
+        attach_translation(out, row)
+        assert all(s.cont is None for s in out.segments)
+
     def test_fingerprint_mismatch_reads_as_stale_text_omitted(self):
         out = _ok_payload()
         attach_translation(out, _done_row(out, source_fingerprint="deadbeef"))

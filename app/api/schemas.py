@@ -1204,6 +1204,10 @@ class LyricsSegment(BaseModel):
     # translation is done AND its source_fingerprint matches the current normalization;
     # a mismatch reads as translation.status == "stale" with text_ko omitted.
     text_ko: Optional[str] = None
+    # True when this line continues the previous line's sentence
+    # (FEAT-lyrics-sonnet-local Step 5). Served under the same rule as text_ko;
+    # otherwise null — translations made before the mark simply have none.
+    cont: Optional[bool] = None
 
 
 class LyricsTranslationInfo(BaseModel):
