@@ -42,7 +42,7 @@ class TestLyricsRoute:
         assert body["availability"] == "ok"
         assert body["trackable"] is True
         assert body["segments"] == [
-            {"i": 0, "text": "hello", "start_ms": 1200, "text_ko": None}]
+            {"i": 0, "text": "hello", "start_ms": 1200, "text_ko": None, "cont": None}]
         # keyed by the playback-side spotify id, resolved server-side (RFC decision)
         assert svc.get_normalized.call_args.kwargs["spotify_track_id"] == _SPOTIFY_ID
         app.dependency_overrides.clear()

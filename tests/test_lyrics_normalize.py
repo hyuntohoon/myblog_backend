@@ -132,7 +132,7 @@ class TestNormalizeLyrics:
             "translation", "annotations"}
         for o in outs:
             assert o.availability == "ok"
-            assert {"i", "text", "start_ms", "text_ko"} == set(o.segments[0].model_dump().keys())
+            assert {"i", "text", "start_ms", "text_ko", "cont"} == set(o.segments[0].model_dump().keys())
 
     def test_plain_disagreement_logged_synced_still_wins(self, caplog):
         import logging
