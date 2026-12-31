@@ -118,6 +118,9 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.lock -r requirements-test.txt
 
+      - name: Lint (ruff)
+        run: ruff check .
+
       # Unit suite only. Integration tests (tests/integration/*) are marked
       # `integration` and require a real DB via TEST_DB_URL — excluded from the
       # PR gate; they self-skip anyway when TEST_DB_URL is unset.

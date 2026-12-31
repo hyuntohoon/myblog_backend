@@ -1,4 +1,6 @@
 pytest>=8.0
+# Pinned so a new release cannot turn the required check red on its own.
+ruff==0.17.8
 # boto3 is provided by the AWS Lambda runtime in prod (deliberately kept out of
 # requirements.txt to keep the deploy bundle small), so tests — which run outside
 # that runtime — must install it explicitly. Only tests/clients/test_sqs_client.py
