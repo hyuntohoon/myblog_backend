@@ -21,6 +21,7 @@
 - **멤버 기능** (FEAT-multi-user-accounts) — `/api/me` (lazy provisioning + 계정 삭제), `/api/reviews/albums/*` (0.5 단위 평점+코멘트, 공개 라이브 집계), `/api/members[/{handle}]` (+ now-playing, 출처 표기), `/api/integrations/*` (Last.fm username / Spotify OAuth+KMS 봉투)
 - **인증·권한** — 모든 뮤테이션은 API GW Cognito authorizer 통과. 백엔드 내부에서 **오너 전용 라우트는 `require_owner`** (`sub == OWNER_SUB`, fail-closed), 멤버 라우트는 `require_cognito_token` + lazy provisioning, 행 단위 `user_id` 스코프. 코드 위치가 SEC-system-hardening Step 6 으로 갈렸습니다: **인증**(Cognito 토큰 검증)은 `app/core/auth.py` — `myblog_music` 의 같은 경로와 **바이트 단위로 동일한 공유 파일**이라 한쪽만 고치면 안 됩니다(워크스페이스의 일일 드리프트 잡이 두 `main` 을 diff). **인가** 계층(`require_owner` / `require_owner_or_draft_agent` / `is_owner` / `resolve_owner`)은 백엔드 전용이라 `app/core/authz.py` 에 있습니다. 어느 라우트가 오너 전용인지는 `tests/test_route_guard_map.py` 가 고정합니다 — 가드를 바꾸면 그 테스트가 깨지는 게 정상입니다.
 - **Publishing** — `POST /api/publish` 가 글 MDX 를 myblog_front 의 content repo 에 GitHub API 로 커밋 → GitHub Actions 가 Astro 빌드 후 S3 + CloudFront 갱신 (ARCH-11 으로 옛 myblog_publish 서비스에서 흡수)
+- **좋아요 트랙 목록** — `GET /api/library/saved-tracks` 는 앨범·아티스트를 eager load 합니다. 회귀 테스트 `tests/integration/test_saved_tracks_queries_db.py` 는 페이지가 커질 때 SELECT 수가 늘면 실패합니다 (N+1 방지, `TEST_DB_URL` 없으면 skip)
 
 ---
 
