@@ -295,10 +295,15 @@ jobs:
         env:
           FUNCTION_NAME: ${{ vars.LAMBDA_FUNCTION_NAME }}
         run: |
+          # The response is the function's whole configuration, environment variables
+          # included. Print status fields only (an allowlist). CLI errors still go to
+          # stderr and fail the step, so a failed deploy stays diagnosable.
           aws lambda update-function-code \
             --function-name "${FUNCTION_NAME:-ratemymusic-api}" \
             --zip-file fileb://bundle.zip \
-            --architectures arm64
+            --architectures arm64 \
+            --query '{State:State,LastUpdateStatus:LastUpdateStatus,LastUpdateStatusReason:LastUpdateStatusReason,LastModified:LastModified,CodeSize:CodeSize,CodeSha256:CodeSha256}' \
+            --output json
 
       # OPS-delivery-safety-gates Step 3 — post-deploy health smoke (health-only,
       # no credentials). The Lambda code is already live here, so this is
