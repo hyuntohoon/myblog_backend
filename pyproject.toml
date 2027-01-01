@@ -5,3 +5,23 @@ pythonpath = ["."]
 markers = [
     "integration: requires external services (a real DB via TEST_DB_URL); excluded from the PR gate",
 ]
+
+# Only the recurring bug classes are linted (CHORE-services-stability step 1).
+[tool.ruff]
+target-version = "py312"
+
+[tool.ruff.lint]
+select = [
+    "T201",    # print()
+    "S113",    # HTTP request without a timeout
+    "TID251",  # banned API: os.getenv / os.environ
+]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"os.getenv".msg = "Read configuration through pydantic-settings (`settings.*`)."
+"os.environ".msg = "Read configuration through pydantic-settings (`settings.*`)."
+
+[tool.ruff.lint.per-file-ignores]
+# Command-line tools print and set environment variables; tests set them.
+"scripts/**" = ["T201", "TID251"]
+"tests/**" = ["TID251"]
