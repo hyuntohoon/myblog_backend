@@ -7,7 +7,7 @@
 # The target and the freeze are both pinned, so this file does not depend on
 # the machine or the day that produced it: a macOS arm64 laptop and the
 # x86_64 CI runner produce byte-identical output.
-# requirements.txt sha256: 1ea6cdd678d85aaf99d66646e125bb546f677fdf55bc36d2bce75662a5d5490e
+# requirements.txt sha256: 8f7a60e71e6f84d22e3813ed4906fc32c338f140ab62843f00d75c55a011a428
 # To regenerate (or to take newer releases, after moving EXCLUDE_NEWER):
 #
 #    ./scripts/compile_requirements.sh
@@ -50,7 +50,7 @@ idna==3.19
     #   requests
 mangum==0.22.0
     # via -r requirements.txt
-myblog-shared-db @ git+https://github.com/hyuntohoon/myblog_shared_db.git@3b5770609199ed3f0c0682896c521abdb5f0c927
+myblog-shared-db @ git+https://github.com/hyuntohoon/myblog_shared_db.git@6dc82ec82641cfd0767f1e63fa02d1b125ff84fe
     # via -r requirements.txt
 psycopg==3.2.13
     # via -r requirements.txt

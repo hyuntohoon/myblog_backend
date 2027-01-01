@@ -46,6 +46,7 @@ from app.di import (
     get_user_service,
 )
 from app.services.artist_primary import primary_artist_map
+from app.services.autoplay_service import MEMBER_DEFAULT_ON
 from app.services.bucket_service import BucketService
 from app.services.planned_rating_service import PlannedRatingService
 from app.services.rating_service import AlbumNotFoundError, RatingService
@@ -110,6 +111,9 @@ def _me_response(user) -> MeResponse:
         display_name=user.display_name,
         avatar_url=user.avatar_url,
         created_at=user.created_at,
+        autoplay_enabled=(
+            MEMBER_DEFAULT_ON if user.autoplay_enabled is None else user.autoplay_enabled
+        ),
     )
 
 

@@ -119,6 +119,7 @@ class UserService:
         *,
         handle: Optional[str] = None,
         display_name: Optional[str] = None,
+        autoplay_enabled: Optional[bool] = None,
     ) -> User:
         """Apply profile edits. Lazy-creates first (a PATCH may be the member's
         first authed call), so the row always exists."""
@@ -127,6 +128,8 @@ class UserService:
             user.handle = handle
         if display_name is not None:
             user.display_name = display_name
+        if autoplay_enabled is not None:
+            user.autoplay_enabled = autoplay_enabled
         user.updated_at = func.now()
         try:
             db.commit()

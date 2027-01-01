@@ -176,7 +176,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: hyuntohoon/myblog_shared_db
-          ref: 3b5770609199ed3f0c0682896c521abdb5f0c927
+          ref: 6dc82ec82641cfd0767f1e63fa02d1b125ff84fe
           token: ${{ secrets.SHARED_DB_PAT }}
           persist-credentials: false
           path: shared-db-schema

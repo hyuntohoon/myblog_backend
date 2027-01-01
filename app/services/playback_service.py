@@ -321,6 +321,8 @@ class PlaybackService:
             .where(
                 ReviewBucketItem.track_id == track_id,
                 ReviewBucket.user_id == member_id,
+                # FEAT-playback-autoplay: a song the server queued gives no standing.
+                ReviewBucketItem.autoplay_reason.is_(None),
             )
             .limit(1)
         ).first() is not None

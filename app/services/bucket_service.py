@@ -1,12 +1,13 @@
 # app/services/bucket_service.py
 from __future__ import annotations
 
+import logging
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, List, Optional, Sequence, Tuple
 
-from sqlalchemy import delete, func, select, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import delete, func, select, text, tuple_, update
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, selectinload
 
 from myblog_shared_db.models import (
@@ -22,7 +23,10 @@ from myblog_shared_db.models import (
     post_albums_table as post_albums,
 )
 
+from app.services import autoplay_service as autoplay_rule
 from app.services.distribution import VARIOUS_ARTISTS
+
+logger = logging.getLogger(__name__)
 
 # Sentinel for "argument not provided" — lets update_bucket() tell an omitted
 # field apart from an explicit None. The route strips unsent fields via
@@ -164,6 +168,14 @@ ALBUM_TRACK_ORDER = (
     Track.created_at.asc(),
     Track.id.asc(),
 )
+
+
+def _is_uuid(raw: str) -> bool:
+    try:
+        uuid.UUID(raw)
+    except ValueError:
+        return False
+    return True
 
 
 class BucketService:
@@ -620,6 +632,7 @@ class BucketService:
         snapshot: Optional[Any] = None,
         today: Optional[date] = None,
         daily_cap: Optional[int] = None,
+        after_item_id: Optional[str] = None,
     ) -> ReviewBucketItem:
         """Add a typed membership to a bucket. FEAT-pocket-buckit: the STEP-2 relax (V30/V31)
         is live, so every kind is writable:
@@ -672,6 +685,7 @@ class BucketService:
             note=note,
             snapshot=snapshot,
             daily_cap=daily_cap,
+            after_item_id=after_item_id,
         )
 
     @staticmethod
@@ -739,6 +753,8 @@ class BucketService:
             .where(
                 ReviewBucket.user_id == user_id,
                 ReviewBucketItem.added_at >= func.now() - text("interval '24 hours'"),
+                # FEAT-playback-autoplay: rows the server queued are not the member's adds.
+                ReviewBucketItem.autoplay_reason.is_(None),
             )
         )
         recent_count = int(recent or 0)
@@ -834,10 +850,15 @@ class BucketService:
         snapshot: Optional[Any],
         artist_id: Optional[str] = None,
         daily_cap: Optional[int] = None,
+        after_item_id: Optional[str] = None,
     ) -> ReviewBucketItem:
         """Non-album kinds (track/review/playback/snapshot/artist). Appended at the end (no
         album score); per-kind dedup matches the V30/V32 partial-uniques; snapshot additionally
         writes one append-only bucket_item_snapshots side-row."""
+        queue = None
+        if item_type == "playback" and self._autoplay_queue(bucket):
+            # Locked so an autoplay batch cannot land between reading and renumbering.
+            queue = self._lock_queue(db, bucket.id, user_id)
         existing = (
             db.query(ReviewBucketItem)
             .filter(ReviewBucketItem.bucket_id == bucket.id)
@@ -915,6 +936,13 @@ class BucketService:
 
         self._check_item_rate_limit(db, user_id, daily_cap)
         item = ReviewBucketItem(**kwargs)
+        if queue is not None:
+            self._place_before_autoplay(db, existing, [item], after_item_id)
+            queue.autoplay_state = autoplay_rule.next_state(
+                queue.autoplay_state,
+                member_ids=[kwargs["track_id"]],
+                queued_ids=[kwargs["track_id"]],
+            )
         db.add(item)
         try:
             db.flush()  # assign item.id (needed for the snapshot FK) before commit
@@ -1042,6 +1070,7 @@ class BucketService:
         *,
         source_album_id: str,
         daily_cap: Optional[int] = None,
+        after_item_id: Optional[str] = None,
     ) -> List[Track]:
         """FEAT-playback-bucket-player Step 3: expand an album into its tracks, appended to the
         bucket as ``item_type='playback'`` rows **in album order**. Returns the tracks added, in
@@ -1098,6 +1127,10 @@ class BucketService:
 
         self._check_item_rate_limit(db, user_id, daily_cap, rows_to_create=len(tracks))
 
+        queue = None
+        if self._autoplay_queue(bucket):
+            queue = self._lock_queue(db, bucket.id, user_id)
+
         next_pos = db.execute(
             select(func.coalesce(func.max(ReviewBucketItem.position), -1)).where(
                 ReviewBucketItem.bucket_id == bucket.id
@@ -1105,16 +1138,25 @@ class BucketService:
         ).scalar_one()
         next_pos = int(next_pos) + 1
 
-        for track in tracks:
-            db.add(
-                ReviewBucketItem(
-                    bucket_id=bucket.id,
-                    item_type="playback",
-                    track_id=track.id,
-                    position=next_pos,
-                )
+        rows = [
+            ReviewBucketItem(
+                bucket_id=bucket.id,
+                item_type="playback",
+                track_id=track.id,
+                position=next_pos + offset,
             )
-            next_pos += 1
+            for offset, track in enumerate(tracks)
+        ]
+        if queue is not None:
+            self._place_before_autoplay(
+                db, self._queue_rows(db, bucket.id), rows, after_item_id
+            )
+            ids = [track.id for track in tracks]
+            queue.autoplay_state = autoplay_rule.next_state(
+                queue.autoplay_state, member_ids=ids, queued_ids=ids
+            )
+        for row in rows:
+            db.add(row)
         db.commit()
         return tracks
 
@@ -1127,6 +1169,7 @@ class BucketService:
         album_id: Optional[str] = None,
         track_ids: Optional[Sequence[str]] = None,
         daily_cap: Optional[int] = None,
+        autoplay: bool = False,
     ) -> Tuple[List[ReviewBucketItem], List[str]]:
         """ARCH-playback-queue-atomic-replace Step 1: make the queue hold exactly ``album_id``'s
         tracks (album order) or ``track_ids`` (request order), in ONE transaction.
@@ -1155,10 +1198,72 @@ class BucketService:
           miss is a TrackNotFoundError before anything is written.
 
         No external call happens inside the transaction.
+
+        **Autoplay** (``autoplay=True``, FEAT-playback-autoplay). Songs picked from the
+        catalogue are appended after the member's rows, marked with ``autoplay_reason``.
+        They are picked *before* the bucket row is locked and fail open: if picking or
+        writing them fails, the queue holds the member's rows alone. They do not count
+        against the daily cap and are left out of ``displaced_track_ids``.
         """
         if (album_id is None) == (track_ids is None):
             raise ValueError("exactly one of album_id / track_ids required")
 
+        picks: List[Tuple[str, str]] = []
+        if (
+            autoplay
+            and autoplay_rule.server_enabled()
+            and (track_ids is None or len(track_ids) <= autoplay_rule.MAX_OWN_QUEUE_AT_PLAY)
+            and autoplay_rule.member_enabled(db, user_id)
+        ):
+            picks = self._picks_at_play(db, user_id, bucket_id, album_id, track_ids)
+
+        replace = dict(album_id=album_id, track_ids=track_ids, daily_cap=daily_cap)
+        try:
+            return self._replace_queue(db, user_id, bucket_id, picks=picks, **replace)
+        except SQLAlchemyError:
+            if not picks:
+                raise
+            logger.warning("queueing autoplay rows failed; replacing without", exc_info=True)
+            return self._replace_queue(db, user_id, bucket_id, picks=[], **replace)
+
+    def _picks_at_play(
+        self,
+        db: Session,
+        user_id: uuid.UUID,
+        bucket_id: str,
+        album_id: Optional[str],
+        track_ids: Optional[Sequence[str]],
+    ) -> List[Tuple[str, str]]:
+        """The batch that follows a ▶. Seeds are the songs being queued, the first one
+        playing."""
+        # Canonical UUID text or the Spotify id unchanged: the forms the pool reports.
+        refs = [str(uuid.UUID(raw)) if _is_uuid(raw) else raw for raw in track_ids or []]
+        return autoplay_rule.pick_safely(
+            autoplay_rule.AutoplayContext(
+                db=db,
+                user_id=user_id,
+                bucket_id=bucket_id,
+                seed_ids=[r for r in refs if _is_uuid(r)],
+                seed_refs=list(track_ids or []),
+                seed_album_id=album_id,
+                current=refs[0] if refs else None,
+                tail=refs[-1] if refs else None,
+                max_own_queue=autoplay_rule.MAX_OWN_QUEUE_AT_PLAY,
+            )
+        )
+
+    def _replace_queue(
+        self,
+        db: Session,
+        user_id: uuid.UUID,
+        bucket_id: str,
+        *,
+        album_id: Optional[str],
+        track_ids: Optional[Sequence[str]],
+        daily_cap: Optional[int],
+        picks: Sequence[Tuple[str, str]],
+    ) -> Tuple[List[ReviewBucketItem], List[str]]:
+        """The one transaction of :meth:`replace_playback_queue`."""
         bucket = (
             db.query(ReviewBucket)
             .filter(ReviewBucket.id == bucket_id, ReviewBucket.user_id == user_id)
@@ -1199,16 +1304,29 @@ class BucketService:
                     ReviewBucketItem.track_id,
                     ReviewBucketItem.position,
                     ReviewBucketItem.id,
+                    ReviewBucketItem.autoplay_reason,
                 )
                 .execution_options(synchronize_session=False)
             ).all()
             displaced_track_ids = [
                 str(r.track_id)
                 for r in sorted(displaced, key=lambda r: (r.position, str(r.id)))
-                if r.track_id
+                if r.track_id and r.autoplay_reason is None
             ]
 
-            new_ids = [row.id for row in self._insert_queue_rows(db, bucket.id, tracks)]
+            # Added to the session first, so one flush writes both kinds of row.
+            picked = self._autoplay_rows(bucket.id, picks, start=len(tracks))
+            db.add_all(picked)
+            rows = self._insert_queue_rows(db, bucket.id, tracks)
+            new_ids = [row.id for row in [*rows, *picked]]
+            if autoplay_rule.server_enabled():
+                own = [track.id for track in tracks]
+                bucket.autoplay_state = autoplay_rule.next_state(
+                    bucket.autoplay_state,
+                    member_ids=own,
+                    queued_ids=[*own, *(track_id for track_id, _ in picks)],
+                    new_run=True,
+                )
             db.commit()
         except Exception:
             db.rollback()
@@ -1293,6 +1411,308 @@ class BucketService:
         db.add_all(rows)
         db.flush()
         return rows
+
+    # ── autoplay (FEAT-playback-autoplay) ─────────────────────────────────────
+
+    @staticmethod
+    def _autoplay_queue(bucket: ReviewBucket) -> bool:
+        """Whether queue writes must keep autoplay's order and state for this bucket."""
+        return (
+            getattr(bucket, "type", "general") == PLAYBACK_BUCKET_TYPE
+            and autoplay_rule.server_enabled()
+        )
+
+    @staticmethod
+    def _lock_queue(db: Session, bucket_id: Any, user_id: uuid.UUID) -> ReviewBucket:
+        """The member's bucket, ``FOR UPDATE``, with its columns re-read under the lock."""
+        bucket = (
+            db.query(ReviewBucket)
+            .filter(ReviewBucket.id == bucket_id, ReviewBucket.user_id == user_id)
+            .populate_existing()
+            .with_for_update()
+            .first()
+        )
+        if bucket is None:
+            raise BucketNotFoundError(bucket_id)
+        return bucket
+
+    @staticmethod
+    def _queue_rows(db: Session, bucket_id: Any) -> List[ReviewBucketItem]:
+        """The queue in play order, with what the serializer reads eager-loaded."""
+        return (
+            db.query(ReviewBucketItem)
+            .options(
+                selectinload(ReviewBucketItem.track).selectinload(Track.artists),
+                selectinload(ReviewBucketItem.track).selectinload(Track.album),
+            )
+            .filter(
+                ReviewBucketItem.bucket_id == bucket_id,
+                ReviewBucketItem.item_type == "playback",
+            )
+            .order_by(ReviewBucketItem.position, ReviewBucketItem.id)
+            .all()
+        )
+
+    @staticmethod
+    def _autoplay_cut(
+        queue: Sequence[ReviewBucketItem], after_item_id: Optional[str]
+    ) -> Optional[ReviewBucketItem]:
+        """The first autoplay row that has not started: added songs go before it. The
+        playing row is ``after_item_id``, else the head."""
+        playing = next(
+            (i for i, row in enumerate(queue) if str(row.id) == str(after_item_id)), 0
+        )
+        return next((row for row in queue[playing + 1 :] if row.autoplay_reason), None)
+
+    def _place_before_autoplay(
+        self,
+        db: Session,
+        queue: Sequence[ReviewBucketItem],
+        new_rows: Sequence[ReviewBucketItem],
+        after_item_id: Optional[str],
+    ) -> None:
+        """Position ``new_rows`` before the upcoming autoplay rows. With none, the
+        positions already set (the end of the queue) stand.
+
+        The rows from there on are shifted in one statement: the session deletes
+        finished rows without the bucket lock, and a row gone meanwhile is skipped.
+        """
+        cut = self._autoplay_cut(queue, after_item_id)
+        if cut is None:
+            return
+        position, cut_id = cut.position, cut.id
+        db.execute(
+            update(ReviewBucketItem)
+            .where(
+                ReviewBucketItem.bucket_id == cut.bucket_id,
+                tuple_(ReviewBucketItem.position, ReviewBucketItem.id)
+                >= tuple_(position, cut_id),
+            )
+            .values(position=ReviewBucketItem.position + len(new_rows) + 1)
+            .execution_options(synchronize_session=False)
+        )
+        for offset, row in enumerate(new_rows, start=1):
+            row.position = position + offset
+
+    @staticmethod
+    def _autoplay_rows(
+        bucket_id: Any, picks: Sequence[Tuple[str, str]], *, start: int
+    ) -> List[ReviewBucketItem]:
+        return [
+            ReviewBucketItem(
+                bucket_id=bucket_id,
+                item_type="playback",
+                track_id=uuid.UUID(track_id),
+                position=start + offset,
+                autoplay_reason=reason,
+            )
+            for offset, (track_id, reason) in enumerate(picks)
+        ]
+
+    def append_autoplay(
+        self,
+        db: Session,
+        user_id: uuid.UUID,
+        bucket_id: str,
+        anchor_item_id: str,
+        *,
+        daily_cap: Optional[int] = None,
+    ) -> Tuple[List[ReviewBucketItem], int]:
+        """Append the next autoplay batch if at most ``REFILL_WHEN_AT_MOST`` rows follow
+        the anchor. Returns ``(whole queue, rows added)``.
+
+        The bucket row stays locked from the check to the commit, so two devices asking at
+        once get one batch: the second one finds the rows of the first after its anchor.
+        Fails open: on any error while picking or writing, nothing is added.
+
+        Appended rows are outside the daily cap, but a member already at the cap gets
+        none: a row dragged to another bucket becomes an ordinary one, so appending and
+        dragging out would otherwise add rows without end.
+        """
+        bucket = self._lock_queue(db, bucket_id, user_id)
+        if getattr(bucket, "type", "general") != PLAYBACK_BUCKET_TYPE:
+            db.rollback()
+            raise BucketTypeError("only the playback queue has autoplay")
+
+        added = 0
+        if autoplay_rule.server_enabled() and autoplay_rule.member_enabled(db, user_id):
+            try:
+                self._check_item_rate_limit(db, user_id, daily_cap)
+                added = self._append_batch(db, bucket, user_id, anchor_item_id)
+                if added:
+                    db.commit()
+            except BucketItemRateLimitError:
+                added = 0
+            except SQLAlchemyError:
+                logger.warning("appending autoplay rows failed", exc_info=True)
+                added = 0
+        if not added:
+            db.rollback()  # releases the row lock
+        return self._queue_rows(db, bucket_id), added
+
+    def _append_batch(
+        self,
+        db: Session,
+        bucket: ReviewBucket,
+        user_id: uuid.UUID,
+        anchor_item_id: str,
+    ) -> int:
+        """Write one batch into the locked queue, uncommitted. Returns its size."""
+        queue = self._queue_rows(db, bucket.id)
+        at = next(
+            (i for i, row in enumerate(queue) if str(row.id) == str(anchor_item_id)), None
+        )
+        if (
+            at is None
+            or len(queue) - at - 1 > autoplay_rule.REFILL_WHEN_AT_MOST
+            or len(queue) >= autoplay_rule.MAX_QUEUE_ROWS_FOR_APPEND
+        ):
+            return 0
+
+        anchor = queue[at]
+        current = None
+        if anchor.autoplay_reason is None and anchor.track_id is not None:
+            current = str(anchor.track_id)
+        own = [
+            str(row.track_id)
+            for row in queue
+            if row.autoplay_reason is None and row.track_id is not None
+        ]
+        seeds = list(dict.fromkeys([*autoplay_rule.state_seeds(bucket.autoplay_state), *own]))
+        seeds = seeds[-autoplay_rule.MAX_SEEDS:]
+        if current is not None and current not in seeds:
+            seeds.append(current)
+        if not seeds:
+            return 0
+
+        # Read before picking: a failed pick rolls back and expires every loaded row.
+        tail = queue[-1].track_id
+        last_position = queue[-1].position
+        queued = [str(row.track_id) for row in queue if row.track_id is not None]
+        state = bucket.autoplay_state
+        bucket_id = bucket.id
+        picks = autoplay_rule.pick_safely(
+            autoplay_rule.AutoplayContext(
+                db=db,
+                user_id=user_id,
+                bucket_id=bucket_id,
+                seed_ids=seeds,
+                current=current,
+                tail=str(tail) if tail is not None else None,
+                exclude_ids=queued,
+            )
+        )
+        if not picks:
+            return 0
+        db.add_all(self._autoplay_rows(bucket_id, picks, start=last_position + 1))
+        bucket.autoplay_state = autoplay_rule.next_state(
+            state, member_ids=own, queued_ids=[track_id for track_id, _ in picks]
+        )
+        db.flush()
+        return len(picks)
+
+    def remove_upcoming_autoplay(
+        self,
+        db: Session,
+        user_id: uuid.UUID,
+        bucket_id: str,
+        after_item_id: Optional[str] = None,
+    ) -> List[ReviewBucketItem]:
+        """Delete the autoplay rows after ``after_item_id`` (all of them without it) and
+        return the queue. A no-op while the feature is off."""
+        bucket = self._lock_queue(db, bucket_id, user_id)
+        if getattr(bucket, "type", "general") != PLAYBACK_BUCKET_TYPE:
+            db.rollback()
+            raise BucketTypeError("only the playback queue has autoplay")
+        queue = self._queue_rows(db, bucket.id)
+        start = 0
+        if after_item_id is not None:
+            at = next(
+                (i for i, row in enumerate(queue) if str(row.id) == str(after_item_id)), None
+            )
+            if at is None:
+                db.rollback()
+                raise ItemNotFoundError(after_item_id)
+            start = at + 1
+        doomed = [row.id for row in queue[start:] if row.autoplay_reason]
+        if doomed and autoplay_rule.server_enabled():
+            db.execute(
+                delete(ReviewBucketItem)
+                .where(
+                    ReviewBucketItem.bucket_id == bucket.id,
+                    ReviewBucketItem.id.in_(doomed),
+                )
+                .execution_options(synchronize_session=False)
+            )
+            db.commit()
+        else:
+            db.rollback()
+        return self._queue_rows(db, bucket_id)
+
+    @staticmethod
+    def _unmark_moved(
+        buckets: List[dict], items_by_id: dict, moved_item_id: Optional[str] = None
+    ) -> None:
+        """A row the member moved becomes the member's own (FEAT-playback-autoplay).
+
+        A move arrives as the bucket's whole new order. ``moved_item_id`` says which row the
+        member moved. Without it the moved rows are inferred, which cannot tell two
+        neighbours' swap apart: the rows that kept their relative order are the longest such run through the new order,
+        and everything outside it was moved. Where two readings are equally long, the
+        member's own rows are taken to have stayed. A cross-bucket move always counts.
+        """
+        named = items_by_id.get(str(moved_item_id)) if moved_item_id else None
+        if named is not None and getattr(named, "autoplay_reason", None):
+            named.autoplay_reason = None
+        for b in buckets:
+            last_listed: dict = {}
+            for item_id in b.get("item_ids", []):
+                row = items_by_id[str(item_id)]
+                if str(row.bucket_id) == str(b["id"]):
+                    last_listed.pop(str(item_id), None)
+                    last_listed[str(item_id)] = row
+                elif getattr(row, "autoplay_reason", None):
+                    row.autoplay_reason = None
+            stayed_here = list(last_listed.values())
+            if moved_item_id or not any(
+                getattr(row, "autoplay_reason", None) for row in stayed_here
+            ):
+                continue
+            kept = BucketService._longest_kept_run(stayed_here)
+            for i, row in enumerate(stayed_here):
+                if i not in kept and row.autoplay_reason:
+                    row.autoplay_reason = None
+
+    @staticmethod
+    def _longest_kept_run(rows: Sequence[ReviewBucketItem]) -> set:
+        """Indexes of ``rows`` (new order) forming the heaviest run whose old positions
+        still increase. Weight orders by length first, then by member rows kept."""
+        size = len(rows)
+        keys = [(row.position, str(row.id)) for row in rows]
+        rank = {key: i for i, key in enumerate(sorted(keys), start=1)}
+        # Fenwick tree over old order: the best (weight, -index) ending below a rank.
+        tree: List[Tuple[int, int]] = [(0, 1)] * (size + 1)
+        weights: List[int] = []
+        links: List[Optional[int]] = []
+        for i, row in enumerate(rows):
+            best = (0, 1)
+            at = rank[keys[i]] - 1
+            while at > 0:
+                best = max(best, tree[at])
+                at &= at - 1
+            weight = best[0] + size + 1 + (0 if row.autoplay_reason else 1)
+            weights.append(weight)
+            links.append(-best[1] if best[0] else None)
+            at = rank[keys[i]]
+            while at <= size:
+                tree[at] = max(tree[at], (weight, -i))
+                at += at & -at
+        end: Optional[int] = max(range(size), key=weights.__getitem__)
+        kept = set()
+        while end is not None:
+            kept.add(end)
+            end = links[end]
+        return kept
 
     @staticmethod
     def _credited_artists(source: Album | Track) -> List[Artist]:
@@ -1497,7 +1917,13 @@ class BucketService:
 
     # ── drag-and-drop persistence ───────────────────────────────────────────────
 
-    def reorder(self, db: Session, user_id: uuid.UUID, buckets: List[dict]) -> None:
+    def reorder(
+        self,
+        db: Session,
+        user_id: uuid.UUID,
+        buckets: List[dict],
+        moved_item_id: Optional[str] = None,
+    ) -> None:
         """Idempotently re-apply a drag result.
 
         Payload: ``[{id, item_ids:[...]}, ...]`` — for each listed bucket, the
@@ -1566,6 +1992,7 @@ class BucketService:
                         "spotify_library is sync-owned and cannot receive a manual add"
                     )
 
+        self._unmark_moved(buckets, items_by_id, moved_item_id)
         for b in buckets:
             for pos, item_id in enumerate(b.get("item_ids", [])):
                 item = items_by_id[str(item_id)]

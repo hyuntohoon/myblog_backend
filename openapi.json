@@ -3,6 +3,18 @@
     "schemas": {
       "AddBucketItemRequest": {
         "properties": {
+          "after_item_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "After Item Id"
+          },
           "album_id": {
             "anyOf": [
               {
@@ -2641,6 +2653,22 @@
         "title": "AutomationWaitingItem",
         "type": "object"
       },
+      "AutoplayAppendRequest": {
+        "additionalProperties": false,
+        "description": "POST /api/buckets/{id}/playback-queue/autoplay body: the queue row playing now.",
+        "properties": {
+          "anchor_item_id": {
+            "format": "uuid",
+            "title": "Anchor Item Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "anchor_item_id"
+        ],
+        "title": "AutoplayAppendRequest",
+        "type": "object"
+      },
       "BucketItemExpansion": {
         "description": "FEAT-my-buckit-artist (V32): the result of a source_* artist add \u2014 a featuring track /\ncompilation album expanded into its credited artists (Various Artists excluded). Present\nONLY on the add response for a source_* artist add; the source row itself is never stored.\n`added` = artists newly inserted this call; `skipped` = credited artists already present\nin the bucket (dedup), so the front can toast \"N \ub2f4\uc74c \u00b7 M \uc911\ubcf5 \uac74\ub108\ub700\".",
         "properties": {
@@ -2710,6 +2738,17 @@
               }
             ],
             "title": "Artist Id"
+          },
+          "autoplay_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Autoplay Reason"
           },
           "id": {
             "title": "Id",
@@ -4092,6 +4131,11 @@
       },
       "MeResponse": {
         "properties": {
+          "autoplay_enabled": {
+            "default": true,
+            "title": "Autoplay Enabled",
+            "type": "boolean"
+          },
           "avatar_url": {
             "anyOf": [
               {
@@ -4942,6 +4986,36 @@
         "title": "PlannedRatingResponse",
         "type": "object"
       },
+      "PlaybackQueueAutoplayResponse": {
+        "description": "The whole queue after an autoplay request, in order. ``added`` is the number of\nrows this request appended; ``autoplay_version`` is set when it appended any.",
+        "properties": {
+          "added": {
+            "default": 0,
+            "title": "Added",
+            "type": "integer"
+          },
+          "autoplay_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Autoplay Version"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/BucketItemResponse"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "title": "PlaybackQueueAutoplayResponse",
+        "type": "object"
+      },
       "PlaybackResolveResponse": {
         "properties": {
           "uri": {
@@ -5677,6 +5751,18 @@
             },
             "title": "Buckets",
             "type": "array"
+          },
+          "moved_item_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Moved Item Id"
           }
         },
         "title": "ReorderRequest",
@@ -5697,6 +5783,11 @@
               }
             ],
             "title": "Album Id"
+          },
+          "autoplay": {
+            "default": false,
+            "title": "Autoplay",
+            "type": "boolean"
           },
           "track_ids": {
             "anyOf": [
@@ -5723,6 +5814,17 @@
       "ReplacePlaybackQueueResponse": {
         "description": "The queue after the replace, and what it displaced.\n\n``items`` are the new playback rows in queue order, each carrying ``spotify_uri``.\n``displaced_track_ids`` are the replaced rows' track ids in their old order \u2014 send them\nback as ``track_ids`` to undo \u2014 replayable only when it holds 1..200 ids, so a client offers\nno Undo when it is empty or longer than the request cap. Both empty \u21d2 nothing to queue (an\nalbum with no synced tracks) and the queue was left untouched.",
         "properties": {
+          "autoplay_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Autoplay Version"
+          },
           "displaced_track_ids": {
             "items": {
               "type": "string"
@@ -7312,6 +7414,17 @@
       },
       "UpdateMeRequest": {
         "properties": {
+          "autoplay_enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Autoplay Enabled"
+          },
           "display_name": {
             "anyOf": [
               {
@@ -8847,6 +8960,125 @@
           }
         ],
         "summary": "Replace Playback Queue",
+        "tags": [
+          "buckets"
+        ]
+      }
+    },
+    "/api/buckets/{bucket_id}/playback-queue/autoplay": {
+      "delete": {
+        "operationId": "remove_upcoming_autoplay_api_buckets__bucket_id__playback_queue_autoplay_delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bucket_id",
+            "required": true,
+            "schema": {
+              "title": "Bucket Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "after_item_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "After Item Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlaybackQueueAutoplayResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Remove Upcoming Autoplay",
+        "tags": [
+          "buckets"
+        ]
+      },
+      "post": {
+        "operationId": "append_autoplay_api_buckets__bucket_id__playback_queue_autoplay_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bucket_id",
+            "required": true,
+            "schema": {
+              "title": "Bucket Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AutoplayAppendRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlaybackQueueAutoplayResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Append Autoplay",
         "tags": [
           "buckets"
         ]
