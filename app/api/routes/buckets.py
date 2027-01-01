@@ -1,7 +1,7 @@
 # app/api/routes/buckets.py
 import logging
 import uuid
-from typing import Dict, Union
+from typing import Dict, Optional, Union
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 from sqlalchemy.exc import IntegrityError
@@ -12,6 +12,7 @@ from app.api.schemas import (
     AlbumBrief,
     ArtistBrief,
     ArtistExpansionResponse,
+    AutoplayAppendRequest,
     BucketItemExpansion,
     BucketItemResponse,
     BucketResponse,
@@ -20,6 +21,7 @@ from app.api.schemas import (
     MoveBucketRequest,
     NightlyGrowRequest,
     NightlyGrowResponse,
+    PlaybackQueueAutoplayResponse,
     PublicAlbumBrief,
     PublicBucket,
     PublicBucketItem,
@@ -50,6 +52,7 @@ from app.di import (
     get_research_service,
     get_sqs_client,
 )
+from app.services.autoplay_service import AUTOPLAY_VERSION
 from app.services.bucket_service import (
     AlbumNotFoundError,
     ArtistNotFoundError,
@@ -152,6 +155,9 @@ def _item_response(
     # FEAT-my-buckit-artist (V32): artist display for an artist row (gated on item_type so a
     # non-artist row's auto-vivified ORM `.artist` is never touched).
     artist = getattr(item, "artist", None) if item_type == "artist" else None
+    autoplay_reason = getattr(item, "autoplay_reason", None)
+    if not isinstance(autoplay_reason, str):  # None, or a test mock
+        autoplay_reason = None
     return BucketItemResponse(
         id=str(item.id),
         item_type=item_type,
@@ -172,6 +178,7 @@ def _item_response(
         track=_track_brief(track) if track is not None else None,
         artist=_artist_brief(artist) if artist is not None else None,
         spotify_uri=_spotify_uri(track) if item_type == "playback" else None,
+        autoplay_reason=autoplay_reason,
     )
 
 
@@ -533,7 +540,12 @@ def reorder(
     claims: Dict = Depends(require_cognito_token),
 ):
     try:
-        svc.reorder(db, member_id, [b.model_dump() for b in req.buckets])
+        svc.reorder(
+            db,
+            member_id,
+            [b.model_dump() for b in req.buckets],
+            moved_item_id=str(req.moved_item_id) if req.moved_item_id else None,
+        )
     except BucketNotFoundError:
         raise HTTPException(status_code=404, detail="Bucket not found")
     except ItemNotFoundError:
@@ -662,6 +674,7 @@ def add_item(
                 bucket_id,
                 source_album_id=req.source_album_id,
                 daily_cap=get_settings().BUCKET_ITEM_DAILY_CAP,
+                after_item_id=str(req.after_item_id) if req.after_item_id else None,
             )
         except BucketNotFoundError:
             raise HTTPException(status_code=404, detail="Bucket not found")
@@ -696,6 +709,7 @@ def add_item(
             note=req.note,
             snapshot=req.snapshot,
             daily_cap=get_settings().BUCKET_ITEM_DAILY_CAP,
+            after_item_id=str(req.after_item_id) if req.after_item_id else None,
         )
     except BucketNotFoundError:
         raise HTTPException(status_code=404, detail="Bucket not found")
@@ -763,6 +777,7 @@ def replace_playback_queue(
             album_id=str(req.album_id) if req.album_id is not None else None,
             track_ids=req.track_ids,
             daily_cap=get_settings().BUCKET_ITEM_DAILY_CAP,
+            autoplay=req.autoplay,
         )
     except BucketNotFoundError:
         raise HTTPException(status_code=404, detail="Bucket not found")
@@ -781,10 +796,75 @@ def replace_playback_queue(
         raise HTTPException(status_code=409, detail=str(e))
     # Playback rows carry no album, so the album-only enrichments (reviewed/research/genres)
     # do not apply — same as the non-album branch of add_item.
+    items = [_item_response(row, False) for row in rows]
     return ReplacePlaybackQueueResponse(
-        items=[_item_response(row, False) for row in rows],
+        items=items,
         displaced_track_ids=displaced,
+        autoplay_version=(
+            AUTOPLAY_VERSION if any(i.autoplay_reason for i in items) else None
+        ),
     )
+
+
+@router.post(
+    "/{bucket_id}/playback-queue/autoplay",
+    response_model=PlaybackQueueAutoplayResponse,
+)
+def append_autoplay(
+    bucket_id: str,
+    req: AutoplayAppendRequest,
+    db: Session = Depends(get_db),
+    svc: BucketService = Depends(get_bucket_service),
+    member_id: uuid.UUID = Depends(provisioned_member_id),
+):
+    # FEAT-playback-autoplay: the next batch for the member's own queue. Appends only when
+    # the feature and the member's switch are on and few enough rows follow the anchor;
+    # either way the answer is the whole current queue.
+    bid = parse_uuid_or_404(bucket_id, detail="Bucket not found")
+    try:
+        rows, added = svc.append_autoplay(
+            db,
+            member_id,
+            str(bid),
+            str(req.anchor_item_id),
+            daily_cap=get_settings().BUCKET_ITEM_DAILY_CAP,
+        )
+    except BucketNotFoundError:
+        raise HTTPException(status_code=404, detail="Bucket not found")
+    except BucketTypeError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return PlaybackQueueAutoplayResponse(
+        items=[_item_response(row, False) for row in rows],
+        added=added,
+        autoplay_version=AUTOPLAY_VERSION if added else None,
+    )
+
+
+@router.delete(
+    "/{bucket_id}/playback-queue/autoplay",
+    response_model=PlaybackQueueAutoplayResponse,
+)
+def remove_upcoming_autoplay(
+    bucket_id: str,
+    after_item_id: Optional[uuid.UUID] = None,
+    db: Session = Depends(get_db),
+    svc: BucketService = Depends(get_bucket_service),
+    member_id: uuid.UUID = Depends(provisioned_member_id),
+):
+    # FEAT-playback-autoplay: drop the autoplay rows after the playing one (all of them
+    # when nothing is playing), in one request.
+    bid = parse_uuid_or_404(bucket_id, detail="Bucket not found")
+    try:
+        rows = svc.remove_upcoming_autoplay(
+            db, member_id, str(bid), str(after_item_id) if after_item_id else None
+        )
+    except BucketNotFoundError:
+        raise HTTPException(status_code=404, detail="Bucket not found")
+    except ItemNotFoundError:
+        raise HTTPException(status_code=404, detail="Item not found")
+    except BucketTypeError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return PlaybackQueueAutoplayResponse(items=[_item_response(row, False) for row in rows])
 
 
 @router.patch(

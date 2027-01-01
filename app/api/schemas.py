@@ -207,6 +207,9 @@ class AddBucketItemRequest(BaseModel):
     #                          (FEAT-playback-bucket-player — album dropped on the queue)
     source_album_id: Optional[str] = None      # expand this album (artists, or tracks)
     source_track_id: Optional[str] = None      # expand this track's credited artists
+    # FEAT-playback-autoplay: a playback add only. The queue row playing now; the added
+    # songs go before the first autoplay row after it. Omitted = the head of the queue.
+    after_item_id: Optional[UUID] = None
 
     @model_validator(mode="after")
     def _require_typed_target(self) -> "AddBucketItemRequest":
@@ -293,6 +296,9 @@ class ReorderBucket(BaseModel):
 
 class ReorderRequest(BaseModel):
     buckets: List[ReorderBucket] = Field(default_factory=list)
+    # FEAT-playback-autoplay: the row the member moved. Moving an autoplay row makes it
+    # their own; without this the server infers it from the new order.
+    moved_item_id: Optional[UUID] = None
 
 
 class AlbumBrief(BaseModel):
@@ -414,6 +420,9 @@ class BucketItemResponse(BaseModel):
     # playback row (null on every other kind), so the player plays the row without a
     # per-track GET /api/playback/resolve. tracks.spotify_id is NOT NULL UNIQUE.
     spotify_uri: Optional[str] = None
+    # FEAT-playback-autoplay: why autoplay added a playback row; null on a row the
+    # member added (or moved).
+    autoplay_reason: Optional[str] = None
 
 
 # ARCH-playback-queue-atomic-replace Step 1 (OQ3): the largest replace one request may carry.
@@ -435,6 +444,9 @@ class ReplacePlaybackQueueRequest(BaseModel):
     track_ids: Optional[List[PlaybackTrackRef]] = Field(
         default=None, min_length=1, max_length=PLAYBACK_QUEUE_REPLACE_MAX_TRACKS
     )
+    # FEAT-playback-autoplay: also queue songs picked from the catalogue after these.
+    # The client sends it only while shuffle and repeat are off.
+    autoplay: bool = False
 
     @model_validator(mode="after")
     def _exactly_one_source(self) -> "ReplacePlaybackQueueRequest":
@@ -453,6 +465,23 @@ class ReplacePlaybackQueueResponse(BaseModel):
     album with no synced tracks) and the queue was left untouched."""
     items: List[BucketItemResponse] = Field(default_factory=list)
     displaced_track_ids: List[str] = Field(default_factory=list)
+    # The picking rule's version when ``items`` holds autoplay rows, else null.
+    autoplay_version: Optional[str] = None
+
+
+class AutoplayAppendRequest(BaseModel):
+    """POST /api/buckets/{id}/playback-queue/autoplay body: the queue row playing now."""
+    model_config = {"extra": "forbid"}
+
+    anchor_item_id: UUID
+
+
+class PlaybackQueueAutoplayResponse(BaseModel):
+    """The whole queue after an autoplay request, in order. ``added`` is the number of
+    rows this request appended; ``autoplay_version`` is set when it appended any."""
+    items: List[BucketItemResponse] = Field(default_factory=list)
+    added: int = 0
+    autoplay_version: Optional[str] = None
 
 
 class BucketResponse(BaseModel):
@@ -1404,6 +1433,8 @@ class MeResponse(BaseModel):
     display_name: str
     avatar_url: Optional[str] = None
     created_at: datetime
+    # FEAT-playback-autoplay: the member's switch (stored choice, else the default).
+    autoplay_enabled: bool = True
 
 
 # ── FEAT-multi-user Phase 3a — listening/AI integrations (Last.fm this step) ──
@@ -1465,6 +1496,7 @@ class UpdateMeRequest(BaseModel):
         default=None, pattern=r"^[a-z0-9][a-z0-9_-]{1,28}[a-z0-9]$"
     )
     display_name: Optional[str] = Field(default=None, min_length=1, max_length=80)
+    autoplay_enabled: Optional[bool] = None
 
 
 # ====== Album ratings (FEAT-multi-user-accounts Phase 1) ======

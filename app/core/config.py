@@ -76,6 +76,12 @@ class Settings(BaseSettings):
     # member in a rolling 24-hour window. Existing edges skipped by the bulk
     # upsert do not consume the cap.
     TRACKED_ARTIST_DAILY_CAP: int = 500
+
+    # FEAT-playback-autoplay. The switch for the whole feature: off, the queue rows and
+    # endpoints behave as before. Turned on in Step 4, together with the client.
+    AUTOPLAY_ENABLED: bool = False
+    # Time box for one pick. Past it, the songs the member asked for are queued alone.
+    AUTOPLAY_PICK_TIMEOUT_MS: int = 1000
     # FEAT-lyrics-match-correction Step 3b (OQ1, owner 2026-10-16): lyrics reports
     # ("가사가 틀려요") a member may create per rolling 24h. Every report in the
     # window counts, resolved ones too; a repeat on a track already open costs nothing.
